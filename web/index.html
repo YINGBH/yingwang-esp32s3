@@ -753,8 +753,8 @@ let logMode = null;      /* { buf, resolve, tag } */
 
 function feedLog(chunk) {
   if (!logMode) return;
-  /* 板子的 @{"ok"...} 是命令应答，不是日志内容，别显示在日志窗口里 */
-  if (chunk && chunk.startsWith('@{"')) return;
+  /* chunk 是 Uint8Array（二进制），不能直接 chunk.startsWith(...)；
+     板子的 @{"ok"...} 应答在下面 body 计算时会按首行跳过。 */
   /* 解码器要跨 chunk 复用：每次 new 一个的话，一个汉字被拆在两个 USB 包里就会变成乱码 */
   if (!logMode.dec) logMode.dec = new TextDecoder();
   logMode.buf += logMode.dec.decode(chunk, { stream: true });
