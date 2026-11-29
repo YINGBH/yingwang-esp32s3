@@ -176,7 +176,16 @@ copies or substantial portions of the Software.
 > 别把 `tools/gen_font.py` 指回系统字体。
 ---
 
-## 9. 本项目自身
+## 9. qrcodegen（二维码生成）
+
+- **来源**：https://github.com/nayuki/QR-Code-generator
+- **作者**：Project Nayuki
+- **许可**：MIT（见 `components/qrcodegen/LICENSE`）
+- **用途**：二维码页生成 WiFi / URL 二维码；`qrcodegen.c` / `qrcodegen.h` 原样引入，未修改。
+
+---
+
+## 10. 本项目自身
 
 - **许可证**：MIT（见 `LICENSE`）
 - **验证码识别模型**：自行用门户公开验证码训练，不含第三方模型权重
@@ -197,6 +206,7 @@ copies or substantial portions of the Software.
 | holiday-cn 数据 | MIT | ✅ |
 | 思源黑体 | OFL-1.1 | ✅ |
 | Noto Sans Mono | OFL-1.1 | ✅ |
+| qrcodegen | MIT | ✅ |
 
 **全部组件都与 MIT 兼容，可以直接分发。**
 
