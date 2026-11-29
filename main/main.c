@@ -50,6 +50,7 @@
 #include "bsp_buttons.h"
 #include "audio_level.h"
 #include "time_weather.h"
+#include "qrcodegen.h"
 #include "hitokoto.h"
 #include "app_state.h"
 #include "config_store.h"
@@ -85,6 +86,8 @@ typedef enum {
     SC_ALARMS,           /* 作息页：显示 4 个闹钟 + 倒计时 + 秒表（只读汇总） */
     SC_STATS,            /* 统计页：每天登录成功/失败、连续成功天数 */
     SC_TRACKER,          /* 扫描页：手动扫一次 BLE 追踪标签 */
+    SC_WEATHER,          /* 天气页：当前天气 + 3 天预报 */
+    SC_QR,               /* 二维码页：WiFi / 仓库，短按 BOOT 切换 */
     
     SC_MODEL,            /* 验证码模型信息：不进翻页循环，只能状态页长按 BOOT 进 */
     SC_CAPTCHA,          /* 不是可循环页面，登录时临时占用 */
@@ -1175,6 +1178,133 @@ static const char *stats_title(int score)
 /* 统计页：今天 / 本周 / 连续成功 / 最近几天明细
    240px 宽只放得下约 20 个 ASCII：长行必须拆，否则右边被切掉（踩过） */
 
+/* 天气页：当前天气 + 未来 3 天预报（数据来自 time_weather / open-meteo） */
+static void render_weather(void)
+{
+    bsp_display_fill_rect(0, 24, 240, 216, TH_BG);
+    time_weather_t tw;
+    time_weather_get(&tw);
+
+    if (!tw.weather_valid && !tw.daily_valid) {
+        bsp_display_text_center(110, "暂无天气数据", TH_DIM, TH_BG, 2);
+        if (tw.fetching) {
+            bsp_display_text_center(140, "拉取中…", TH_DIM, TH_BG, 1);
+        }
+        return;
+    }
+
+    char buf[64];
+
+    /* 当前天气 */
+    if (tw.weather_valid) {
+        snprintf(buf, sizeof(buf), "%dC", tw.temp_c);
+        bsp_display_text(8, 30, buf, TH_INFO, TH_BG, 3);
+        const char *d = (tw.desc && tw.desc[0]) ? tw.desc : time_weather_wmo_text(tw.code);
+        bsp_display_text(120, 40, d, TH_FG, TH_BG, 2);
+        snprintf(buf, sizeof(buf), "湿度 %d%%", tw.humidity);
+        bsp_display_text(120, 66, buf, TH_DIM, TH_BG, 1);
+    }
+
+    /* 三天预报 */
+    if (tw.daily_valid) {
+        static const char *lbl[3] = { "今天", "明天", "后天" };
+        for (int i = 0; i < 3; i++) {
+            int y = 96 + i * 34;
+            bsp_display_text(8, y, lbl[i], TH_ACCENT, TH_BG, 1);
+            const char *fd = tw.fc[i].desc[0] ? tw.fc[i].desc
+                                              : time_weather_wmo_text(tw.fc[i].code);
+            bsp_display_text(52, y, fd, TH_FG, TH_BG, 1);
+            snprintf(buf, sizeof(buf), "%d~%dC", tw.fc[i].tmin, tw.fc[i].tmax);
+            bsp_display_text(146, y, buf, TH_FG, TH_BG, 1);
+        }
+        snprintf(buf, sizeof(buf), "日出 %s  日落 %s", tw.sunrise, tw.sunset);
+        bsp_display_text(8, 206, buf, TH_DIM, TH_BG, 1);
+    }
+
+    /* 空气质量 */
+    if (tw.aqi_valid) {
+        snprintf(buf, sizeof(buf), "空气 %s  AQI %d", tw.quality, tw.aqi);
+        bsp_display_text(8, 186, buf, TH_DIM, TH_BG, 1);
+    }
+}
+
+/* 二维码页：BOOT 切换「扫码连 WiFi」/ GitHub 仓库。必须白底黑块，不能用主题色。 */
+static int s_qr_mode = 0;      /* 0 = WiFi，1 = GitHub 仓库 */
+
+/* WiFi 二维码规范要求转义 \ ; , : " 这几个字符，否则手机扫码会解析错 */
+static void wifi_qr_escape(char *dst, size_t cap, const char *src)
+{
+    size_t j = 0;
+    for (size_t i = 0; src[i] != '\0' && j + 2 < cap; i++) {
+        char c = src[i];
+        if (c == '\\' || c == ';' || c == ',' || c == ':' || c == '"') {
+            dst[j++] = '\\';
+        }
+        dst[j++] = c;
+    }
+    dst[j] = '\0';
+}
+
+static void render_qr(void)
+{
+    bsp_display_fill_rect(0, 24, 240, 216, 0xFFFF);
+
+    static uint8_t qr[qrcodegen_BUFFER_LEN_MAX];
+    static uint8_t tmp[qrcodegen_BUFFER_LEN_MAX];
+
+    app_settings_t cfg;
+    config_store_snapshot(&cfg);
+
+    char text[320];   /* 转义后 SSID(≤95) + 密码(≤159) + 格式串，留足余量防截断 */
+    if (s_qr_mode == 0) {
+        if (cfg.wifi_ssid[0] == '\0') {
+            bsp_display_text_center(110, "WiFi 尚未配置", 0x0000, -1, 1);
+            return;
+        }
+        char ssid[96];
+        char pass[160];
+        wifi_qr_escape(ssid, sizeof(ssid), cfg.wifi_ssid);
+        if (cfg.wifi_pass[0]) {
+            wifi_qr_escape(pass, sizeof(pass), cfg.wifi_pass);
+            snprintf(text, sizeof(text), "WIFI:T:WPA;S:%s;P:%s;;", ssid, pass);
+        } else {
+            snprintf(text, sizeof(text), "WIFI:T:nopass;S:%s;;", ssid);
+        }
+    } else {
+        snprintf(text, sizeof(text), "https://github.com/YINGBH/yingwang-esp32s3");
+    }
+
+    bool ok = qrcodegen_encodeText(text, tmp, qr, qrcodegen_Ecc_MEDIUM,
+                                   qrcodegen_VERSION_MIN, 10,
+                                   qrcodegen_Mask_AUTO, true);
+    if (!ok) {
+        bsp_display_text_center(110, "二维码生成失败", TH_WARN, TH_BG, 1);
+        return;
+    }
+
+    int size  = qrcodegen_getSize(qr);
+    int quiet = 2;                      /* 安静区，扫码更稳 */
+    int total = size + quiet * 2;
+    int area  = 196;
+    int mod   = area / total;
+    if (mod < 1) mod = 1;
+    int px = total * mod;
+    int x0 = (240 - px) / 2;
+    int y0 = 24 + (196 - px) / 2;
+
+    for (int y = 0; y < size; y++) {
+        for (int x = 0; x < size; x++) {
+            if (qrcodegen_getModule(qr, x, y)) {
+                bsp_display_fill_rect(x0 + (x + quiet) * mod,
+                                      y0 + (y + quiet) * mod, mod, mod, 0x0000);
+            }
+        }
+    }
+
+    const char *hint = (s_qr_mode == 0) ? "扫码连 WiFi    按 BOOT 切换"
+                                        : "GitHub 仓库    按 BOOT 切换";
+    bsp_display_text(8, 222, hint, 0x0000, -1, 1);
+}
 
 static void render_stats(void)
 {
@@ -2948,6 +3078,14 @@ static void ui_task(void *arg)
             render_tracker();
             break;
         }
+        case SC_WEATHER:
+            draw_header("天气", s_state);
+            render_weather();
+            break;
+        case SC_QR:
+            draw_header("二维码", s_state);
+            render_qr();
+            break;
         
         case SC_MODEL:
             draw_header("模型", s_state);
@@ -3856,6 +3994,13 @@ static void on_button(bsp_button_t btn, void *user)
         } else {
             ESP_LOGW(TAG, "手动扫描：正在扫或启动失败");
         }
+        s_force_redraw = true;
+        return;
+    }
+
+    /* 二维码页：短按 BOOT 在 WiFi / 仓库之间切换 */
+    if (s_screen == SC_QR && btn == BSP_BTN_BOOT) {
+        s_qr_mode = (s_qr_mode + 1) % 2;
         s_force_redraw = true;
         return;
     }
