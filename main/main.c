@@ -1283,9 +1283,9 @@ static void render_qr(void)
     }
 
     int size  = qrcodegen_getSize(qr);
-    int quiet = 2;                      /* 安静区，扫码更稳 */
+    int quiet = 4;                      /* 标准安静区（≥4 模块），留足白边不贴屏 */
     int total = size + quiet * 2;
-    int area  = 196;
+    int area  = 192;                    /* 略收小，给下侧留足安静区 */
     int mod   = area / total;
     if (mod < 1) mod = 1;
     int px = total * mod;
