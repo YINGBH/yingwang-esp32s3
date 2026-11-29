@@ -44,6 +44,13 @@ esp_err_t bg_erase(void);
 /** 把背景图画到屏幕上（从 flash 逐行读，不用大缓冲） */
 esp_err_t bg_draw(void);
 
+/**
+ * 把整张背景读进 dst（必须 ≥ BG_BYTES 字节，建议放 PSRAM）。
+ * 给需要"局部擦回背景"的页面用：读一次缓存起来，
+ * 之后每秒只做内存拷贝，不用反复读 flash。
+ */
+esp_err_t bg_read_pixels(uint16_t *dst);
+
 
 /* ---- 多槽位（两张背景图轮换）---- */
 #define BG_SLOTS 2

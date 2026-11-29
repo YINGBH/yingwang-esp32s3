@@ -26,6 +26,10 @@ int cal_days_in_month(int year, int month)
 
 int cal_first_weekday(int year, int month)
 {
+    /* 公开 API，先校验 month，否则 t[month-1] 会越界读（BUG-75） */
+    if (month < 1 || month > 12) {
+        return -1;
+    }
     /* 按日历规则起算，蔡勒公式的常用变形 */
     static const int t[] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
     int y = year;

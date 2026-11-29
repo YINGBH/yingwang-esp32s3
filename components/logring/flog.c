@@ -13,20 +13,26 @@
 
 static const char *TAG = "flog";
 
-/* 日志环：放在 storage 分区 0x80000 起。
-   前面 0x0 是验证码模型（~383KB），0x60000 是背景图（128KB），
-   0x80000 往后的 3 MB 以前完全空着，现在全部给日志。 */
-#define FLOG_BASE       0x80000         /* storage 分区内偏移 */
+/* 日志环：放在 storage 分区 0xA0000 起。
+   前面布局（storage 分区内偏移）：
+     0x000000  验证码模型（~0x5D890）
+     0x060000  背景图槽 0（128KB）
+     0x080000  背景图槽 1（128KB）← 到 0xA0000
+     0x0A0000  ── 本模块：日志环，到分区末尾 0x3E0000 ──
+   曾经这里从 0x80000 起，正好压在背景图槽 1 上：
+   切到槽 1 上传图片会擦掉日志环前 32 页，日志回滚也会擦掉背景图。
+   两处布局常量集中到 storage_layout.h，并用 _Static_assert 保证不重叠。 */
+#include "storage_layout.h"
+#define FLOG_BASE       STORAGE_LOG_BASE
 #define FLOG_PAGE_SIZE  0x1000
-#define FLOG_PAGES      864             /* (0x3E0000-0x80000)/0x1000 = 3.375 MB */
-#define FLOG_MAGIC      0x474F4C32u     /* 'FL2'：换值让旧环数据自动失效 */
+#define FLOG_PAGES      STORAGE_LOG_PAGES
+#define FLOG_MAGIC      0x474F4C33u     /* 'FL3'：地址从 0x80000 迁到 0xA0000，换值让旧环残留页自动失效 */
 #define FLOG_HDR        16
 #define FLOG_STAGE_MAX  3072
 #define FLOG_REC_MAX    2048
-/* 单次 LOGF 最多回传 96 页（384KB，约 7600 行）：和以前一样大。
-   环本身有 3.375 MB（约 68000 行），只是不回传那么多 ——
-   一次回传 3 MB 会把串口占死十几分钟，界面也会卡住。 */
-#define FLOG_READ_PAGES 864
+/* 单次 LOGF 最多回传 96 页（384KB，约 7600 行）：环本身有 3.25 MB，
+   但一次回传 3 MB 会把串口占死十几分钟、PSRAM 峰值 3.5MB 也容易 OOM。 */
+#define FLOG_READ_PAGES 96
 
 static const esp_partition_t *s_part = NULL;
 static volatile int s_page = -1;        /* 当前写页（-1 = 还没开始） */
@@ -66,10 +72,14 @@ static bool next_page(void)
     return true;
 }
 
+/* 快照缓冲：flush_stage 在锁内把要写的记录拷到这里，锁外再写 flash。
+   放在 .bss 而不是栈上：flog_task 栈只有 4096，局部 2050 字节数组踩过栈溢出。 */
+static uint8_t s_flush_buf[FLOG_REC_MAX + 2];
+
 /* 把 stage 里的内容写进 flash（尽量塞进当前页，塞不下就换页） */
 static void flush_stage(void)
 {
-    if (!s_ready || s_stage_len == 0) {
+    if (!s_ready) {
         return;
     }
     /* 第一次写入：先把第 0 页擦干净并写好页头，
@@ -103,13 +113,25 @@ static void flush_stage(void)
             }
             continue;
         }
-        uint8_t rec[FLOG_REC_MAX + 2];
+
+        /* 锁内拷贝快照：append 会 memmove s_stage，不能在写 flash 的
+           几十毫秒里让它继续改。拷出来后锁外写，既不阻塞日志、也不读脏数据。 */
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        if (written + chunk > s_stage_len) {
+            chunk = s_stage_len - written;   /* append 可能丢了尾部，按实际收缩 */
+        }
+        if (chunk == 0) {
+            xSemaphoreGive(s_lock);
+            break;
+        }
         uint16_t len = (uint16_t) chunk;
-        memcpy(rec, &len, 2);
-        memcpy(rec + 2, s_stage + written, chunk);
+        memcpy(s_flush_buf, &len, 2);
+        memcpy(s_flush_buf + 2, s_stage + written, chunk);
+        xSemaphoreGive(s_lock);
+
         esp_err_t err = esp_partition_write(
             s_part, (size_t) FLOG_BASE + (size_t) s_page * FLOG_PAGE_SIZE + s_off,
-            rec, chunk + 2);
+            s_flush_buf, chunk + 2);
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "写日志失败: %s", esp_err_to_name(err));
             break;
@@ -119,6 +141,9 @@ static void flush_stage(void)
     }
     if (written > 0) {
         xSemaphoreTake(s_lock, portMAX_DELAY);
+        if (written > s_stage_len) {
+            written = s_stage_len;
+        }
         memmove(s_stage, s_stage + written, s_stage_len - written);
         s_stage_len -= written;
         xSemaphoreGive(s_lock);
@@ -392,16 +417,53 @@ int flog_clear(void)
     if (!s_ready) {
         return -1;
     }
-    for (int p = 0; p < FLOG_PAGES; p++) {
-        esp_partition_erase_range(s_part, (size_t) FLOG_BASE + (size_t) p * FLOG_PAGE_SIZE,
-                                  FLOG_PAGE_SIZE);
+    /* 擦 832 页要十几秒：先暂停 flush 任务，避免它一边擦一边写。
+       关键顺序：必须先拿到 s_lock 再挂起任务。flush_stage() 会持锁 memcpy，
+       若先挂起正好撞上它持锁，互斥锁只能由持有者释放 → 下面的 take 永久死锁，
+       vTaskResume 也在其后永不可达。拿锁成功即证明任务当前不在锁内。 */
+    if (s_lock != NULL) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
     }
+    if (s_task != NULL) {
+        vTaskSuspend(s_task);
+    }
+    /* 先在锁内把元数据清零：flush_stage 见 s_page<0 会直接返回，
+       flog_task 又已挂起，故擦除期间不会有任何 flash 写入 */
     s_page = -1;
     s_off = 0;
     s_seq = 0;
-    xSemaphoreTake(s_lock, portMAX_DELAY);
     s_stage_len = 0;
-    xSemaphoreGive(s_lock);
-    ESP_LOGI(TAG, "flash 日志已清空");
-    return 0;
+    if (s_lock != NULL) {
+        xSemaphoreGive(s_lock);
+    }
+
+    /* 锁外擦除：flog_append 仍能往 s_stage 累积（不写 flash），
+       避免持锁做长 IO 阻塞所有日志写入数秒 */
+    int failed = 0;
+    for (int p = 0; p < FLOG_PAGES; p++) {
+        esp_err_t e = esp_partition_erase_range(
+            s_part, (size_t) FLOG_BASE + (size_t) p * FLOG_PAGE_SIZE,
+            FLOG_PAGE_SIZE);
+        if (e != ESP_OK) {
+            failed++;
+        }
+        if ((p & 31) == 31) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+    }
+
+    /* 擦完重新拿锁，丢弃擦除期间 flog_append 累积的 staging 数据 */
+    if (s_lock != NULL) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+    }
+    s_seq = 0;
+    s_stage_len = 0;
+    if (s_lock != NULL) {
+        xSemaphoreGive(s_lock);
+    }
+    if (s_task != NULL) {
+        vTaskResume(s_task);
+    }
+    ESP_LOGI(TAG, "flash 日志已清空（%d 页失败）", failed);
+    return failed ? -2 : 0;
 }

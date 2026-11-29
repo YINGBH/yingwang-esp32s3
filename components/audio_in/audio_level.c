@@ -49,6 +49,10 @@ static i2s_chan_handle_t s_rx = NULL;
 static int16_t *s_rec_dst = NULL;
 static int      s_rec_cap = 0;
 static SemaphoreHandle_t s_lock = NULL;
+/* BUG-74：start 的「查 ready → 建通道/建任务」必须原子，
+   并发首次调用会各建一条 I2S 通道、两套任务抢同一路 DMA */
+static SemaphoreHandle_t s_start_lock = NULL;
+static portMUX_TYPE s_start_mux = portMUX_INITIALIZER_UNLOCKED;
 static audio_level_t s_level = {0, 0, -90.0f, false};
 
 /* 平滑：新值权重 30%，避免数字乱跳 */
@@ -66,7 +70,10 @@ void audio_level_pause(bool pause)
 {
     s_paused = pause;
     if (pause) {
-        i2s_channel_disable(s_rx);
+        /* BUG-23：通道可能还没建好就调用了 pause，空句柄 disable 是未定义行为 */
+        if (s_rx != NULL) {
+            i2s_channel_disable(s_rx);
+        }
         ESP_LOGI(TAG, "麦克风已暂停");
     } else if (s_rx != NULL) {
         i2s_channel_enable(s_rx);
@@ -158,7 +165,30 @@ static void audio_task(void *arg)
     }
 }
 
-esp_err_t audio_level_start(void)
+/* BUG-74：把整个「查-建」过程锁起来，避免两个调用方同时初始化 */
+static void audio_start_lock(void)
+{
+    if (s_start_lock == NULL) {
+        portENTER_CRITICAL(&s_start_mux);
+        if (s_start_lock == NULL) {
+            s_start_lock = xSemaphoreCreateMutex();
+        }
+        portEXIT_CRITICAL(&s_start_mux);
+    }
+    if (s_start_lock) {
+        xSemaphoreTake(s_start_lock, portMAX_DELAY);
+    }
+}
+
+static void audio_start_unlock(void)
+{
+    if (s_start_lock) {
+        xSemaphoreGive(s_start_lock);
+    }
+}
+
+/* 实际启动逻辑，调用方必须已持有 s_start_lock */
+static esp_err_t audio_level_start_inner(void)
 {
     /* 幂等：已经启动过就直接返回。
        以前每调一次就新建互斥锁 + I2S 通道 + 任务，
@@ -227,12 +257,29 @@ esp_err_t audio_level_start(void)
         return err;
     }
 
-    s_level.ready = true;
-    xTaskCreate(audio_task, "audio_level", 4096, NULL, 3, NULL);
+    if (xTaskCreate(audio_task, "audio_level", 4096, NULL, 3, NULL) != pdPASS) {
+        /* BUG-73：任务没建成就不能报 ready，否则界面显示"假工作"、
+           后面 rec_start 也拿不到真正读取的任务 */
+        ESP_LOGE(TAG, "电平任务创建失败");
+        i2s_channel_disable(s_rx);
+        i2s_del_channel(s_rx);
+        s_rx = NULL;
+        s_level.ready = false;
+        return ESP_ERR_NO_MEM;
+    }
+    s_level.ready = true;           /* BUG-73：只在任务创建成功后置位 */
 
     ESP_LOGI(TAG, "麦克风就绪 %dHz 单声道 (WS=%d SCK=%d DIN=%d)",
              SAMPLE_RATE, BOARD_MIC_WS, BOARD_MIC_SCK, BOARD_MIC_DIN);
     return ESP_OK;
+}
+
+esp_err_t audio_level_start(void)
+{
+    audio_start_lock();
+    esp_err_t err = audio_level_start_inner();
+    audio_start_unlock();
+    return err;
 }
 
 void audio_level_get(audio_level_t *out)
@@ -359,10 +406,13 @@ esp_err_t audio_rec_start(int16_t *dst, int cap_samples)
     s_rec_gain = REC_AGC_ENABLE ? 0.0 : REC_FIXED_GAIN;
     s_rec_peak = 0;
     s_rec_peak_age = REC_PEAK_HOLD;
-    /* 录音前强制复位通道状态：disable 再 enable */
+    /* BUG-23：先让电平任务停读并让出 I2S，再复位通道；
+       原来先 disable/enable 再 hold，电平任务可能正卡在 i2s_channel_read 里，
+       两个读者抢同一路 DMA 会 TIMEOUT / INVALID_STATE */
+    audio_level_hold(true);
+    vTaskDelay(pdMS_TO_TICKS(60));   /* 等电平任务退出读调用 */
     i2s_channel_disable(s_rx);
     i2s_channel_enable(s_rx);
-    audio_level_hold(true);      /* 让电平任务让出 I2S，但保持通道使能 */
     if (xTaskCreate(audio_rec_task, "audio_rec", 3072, NULL, 5, NULL) != pdPASS) {
         s_rec_run = false;
         audio_level_hold(false);
@@ -445,9 +495,14 @@ esp_err_t audio_level_probe(int32_t *out_min, int32_t *out_max,
     esp_err_t een = i2s_channel_enable(s_rx);
     if (een != ESP_OK) {
         ESP_LOGE(TAG, "使能 I2S 失败: %s", esp_err_to_name(een));
+        /* BUG-23：出错路径必须恢复电平任务，否则 s_paused 永久 true，
+           麦克风电平从此冻结（诊断页一直显示 0） */
+        audio_level_hold(false);
         return een;
     }
-    s_paused = false;
+    /* BUG-23：原来这里写 s_paused=false，等于又把电平任务放回 I2S，
+       和上面的 hold(true) 自相矛盾（两个任务抢同一路 DMA）。
+       采样期间保持暂停，循环结束后统一 audio_level_hold(false) 恢复。 */
 
     static int32_t buf[256 * 2];
     int32_t vmin = 32767, vmax = -32768;

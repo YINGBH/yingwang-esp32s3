@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include "esp_crt_bundle.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
 #include "esp_random.h"
@@ -12,7 +13,12 @@
 
 static const char *TAG = "hitokoto";
 
-#define HITO_MAX_CJK  16
+/* 输出缓冲 96 字节、留 1 字节 NUL，最多 31 个纯汉字（31*3=93）；
+   带标点时汉字数相应减少。HITO_MAX_CJK 不能超过 31。 */
+#define HITO_MAX_CJK  31
+/* 下游 esl_text_long[96] 缓冲，一言输出不能超过它，
+   否则 strlcpy 会截掉尾部字符。fetch 内部按这个字节预算收口。 */
+#define HITO_OUT_BYTES 96
 #define HITO_BODY_MAX 4096
 
 /* 说明：
@@ -68,6 +74,7 @@ static bool try_fetch(const char *url, const char *host_header, resp_ctx_t *ctx)
         .user_data = ctx,
         .timeout_ms = 12000,
         .keep_alive_enable = false,
+        .crt_bundle_attach = esp_crt_bundle_attach,   /* 兜底源是 https，不挂 CA 会握手失败（BUG-17） */
     };
     if (host_header) {
         cfg.host = host_header;
@@ -90,34 +97,88 @@ static bool try_fetch(const char *url, const char *host_header, resp_ctx_t *ctx)
 }
 
 
-/* 从一行文本里挑出汉字，最多 maxc 个 */
+/* 保留的中文标点（必须在价签字库里，否则显示成 ?）：
+   CJK_ALL 的 PUNCTUATION 与之对应。标点不计入 maxc 汉字上限。
+   引号单独映射到弯引号，因为直引号 " 在字库里是半角 ASCII，16px 汉字格渲染会偏。 */
+static bool keep_punct(uint32_t cp)
+{
+    switch (cp) {
+    case 0xFF0C: case 0x3002: case 0xFF01: case 0xFF1F:  /* ，。！？ */
+    case 0xFF1B: case 0xFF1A: case 0x3001:               /* ；：、 */
+    case 0x300A: case 0x300B: case 0xFF08: case 0xFF09:  /* 《》（） */
+    case 0x300C: case 0x300D: case 0x300E: case 0x300F:  /* 「」『』 */
+    case 0x2026: case 0x2014: case 0xFF5E: case 0x00B7:  /* …—～· */
+    case 0x201C: case 0x201D: case 0x2018: case 0x2019:  /* “ ” ‘ ’ */
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* 从一行文本里挑出汉字 + 中文标点，汉字最多 maxc 个。
+   标点保留原样（读起来能断句），但不计入汉字数上限；
+   不在白名单里的字符（含半角标点、英文、emoji）跳过。 */
 static int pick_cjk(const char *src, char *out, size_t cap, int maxc)
 {
+    /* 输出不能超过下游 48 字节缓冲；按 UTF-8 字符边界收口，不截半字 */
+    if (cap > HITO_OUT_BYTES) {
+        cap = HITO_OUT_BYTES;
+    }
     size_t o = 0;
     int cjk = 0;
     const unsigned char *q = (const unsigned char *) src;
-    while (*q && cjk < maxc && o + 4 < cap) {
+    while (*q && o + 3 < cap) {
         if (*q < 0x80) {
             q++;
             continue;
         }
+        uint32_t cp = 0;
+        int bytes = 0;
         if ((*q & 0xF0) == 0xE0 && q[1] && q[2]) {
-            if (*q >= 0xE4 && *q <= 0xE9) {
-                memcpy(out + o, q, 3);
-                o += 3;
-                cjk++;
-            }
-            q += 3;
+            cp = ((uint32_t)(*q & 0x0F) << 12) | ((uint32_t)(q[1] & 0x3F) << 6) | (q[2] & 0x3F);
+            bytes = 3;
         } else if ((*q & 0xF8) == 0xF0 && q[1] && q[2] && q[3]) {
-            q += 4;
+            cp = ((uint32_t)(*q & 0x07) << 18) | ((uint32_t)(q[1] & 0x3F) << 12) |
+                 ((uint32_t)(q[2] & 0x3F) << 6) | (q[3] & 0x3F);
+            bytes = 4;
         } else if ((*q & 0xE0) == 0xC0 && q[1]) {
-            q += 2;
+            cp = ((uint32_t)(*q & 0x1F) << 6) | (q[1] & 0x3F);
+            bytes = 2;
         } else {
             q++;
+            continue;
         }
+        bool is_hanzi = (*q >= 0xE4 && *q <= 0xE9);
+        if (is_hanzi && cjk >= maxc) {
+            break;                     /* 汉字数到上限，连同后面的标点一起停 */
+        }
+        if (is_hanzi || keep_punct(cp)) {
+            memcpy(out + o, q, bytes);
+            o += bytes;
+            if (is_hanzi) {
+                cjk++;
+            }
+        }
+        q += bytes;
     }
     out[o] = '\0';
     return cjk;
+}
+
+/* 200 也可能返回门户/网关的 HTML 错误页，别把里面的汉字当一言（BUG-59） */
+static bool looks_like_html(const char *s)
+{
+    if (s == NULL) {
+        return false;
+    }
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') {
+        s++;
+    }
+    if (s[0] == '<') {
+        return true;
+    }
+    return strcasestr(s, "<html") != NULL || strcasestr(s, "<!doctype") != NULL ||
+           strcasestr(s, "<title") != NULL || strcasestr(s, "<body") != NULL;
 }
 
 bool hitokoto_fetch(char *out, size_t cap)
@@ -127,14 +188,12 @@ bool hitokoto_fetch(char *out, size_t cap)
     }
     out[0] = '\0';
 
-    static char *s_body = NULL;
-    if (s_body == NULL) {
-        s_body = (char *) malloc(HITO_BODY_MAX);
-        if (s_body == NULL) {
-            return false;
-        }
+    /* 每次调用独立分配：原来的函数级 static s_body 会被并发任务互相覆盖（BUG-57） */
+    char *body = (char *) malloc(HITO_BODY_MAX);
+    if (body == NULL) {
+        return false;
     }
-    resp_ctx_t ctx = { .buf = s_body, .cap = HITO_BODY_MAX, .len = 0 };
+    resp_ctx_t ctx = { .buf = body, .cap = HITO_BODY_MAX, .len = 0 };
 
     bool ok = try_fetch(HITO_URL, NULL, &ctx);
     if (!ok) {
@@ -150,35 +209,44 @@ bool hitokoto_fetch(char *out, size_t cap)
            改用仓库里的短句列表：拉一份文本，随机挑一行 */
         ESP_LOGI(TAG, "官方接口不通，改拉仓库短句列表");
         ok = try_fetch(HITO_QUOTES_URL, NULL, &ctx);
-        if (ok) {
-            /* 按行切，随机挑一条非注释行 */
+        if (ok && !looks_like_html(body)) {
             int lines = 0;
-            for (char *p = s_body; *p; p++) {
+            for (char *p = body; *p; p++) {
                 if (*p == '\n') {
                     lines++;
                 }
             }
-            int want = (int) (esp_random() % (uint32_t) (lines > 0 ? lines : 1));
-            char *p = s_body;
-            for (int i = 0; i < want && p; i++) {
-                p = strchr(p, '\n');
-                if (p) {
-                    p++;
-                }
+            /* 末行没有换行符也算一行，否则它永远不会被选中（BUG-58） */
+            if (body[0] != '\0' && body[ctx.len - 1] != '\n') {
+                lines++;
             }
-            if (p) {
+            int want = (int) (esp_random() % (uint32_t) (lines > 0 ? lines : 1));
+            /* 随机到注释/空行/纯英文行时继续往后试，不要直接放弃（BUG-58） */
+            for (int t = 0; t < lines; t++) {
+                int idx = (want + t) % lines;
+                char *p = body;
+                for (int i = 0; i < idx && p; i++) {
+                    p = strchr(p, '\n');
+                    if (p) {
+                        p++;
+                    }
+                }
+                if (p == NULL) {
+                    break;
+                }
                 char *nl = strchr(p, '\n');
                 if (nl) {
                     *nl = '\0';
                 }
-                if (p[0] == '#' || p[0] == '\0') {
-                    p = NULL;
+                if (p[0] != '#' && p[0] != '\0') {
+                    pick_cjk(p, out, cap, HITO_MAX_CJK);
                 }
-            }
-            if (p) {
-                pick_cjk(p, out, cap, HITO_MAX_CJK);
+                if (nl) {
+                    *nl = '\n';          /* 还原，下一轮还要继续遍历 */
+                }
                 if (out[0]) {
                     ESP_LOGI(TAG, "从中取到：%s", out);
+                    free(body);
                     return true;
                 }
             }
@@ -187,19 +255,25 @@ bool hitokoto_fetch(char *out, size_t cap)
         {
             const char *q = HITO_QUOTES[esp_random() % HITO_QUOTE_COUNT];
             pick_cjk(q, out, cap, HITO_MAX_CJK);
-            if (out[0]) {
-                ESP_LOGI(TAG, "网络不通，用内置句子：%s", out);
-                return true;
-            }
+        }
+        free(body);
+        if (out[0]) {
+            ESP_LOGI(TAG, "网络不通，用内置句子：%s", out);
+            return true;
         }
         return false;
     }
 
-    int cjk = pick_cjk(s_body, out, cap, HITO_MAX_CJK);
-    if (cjk == 0) {
-        ESP_LOGW(TAG, "一言没有汉字可用（%u 字节）", (unsigned) ctx.len);
-        return false;
+    /* HTTP 200 也可能返回 HTML 错误页（门户拦截/GitHub 404），别当一言显示（BUG-59） */
+    if (looks_like_html(body) || pick_cjk(body, out, cap, HITO_MAX_CJK) == 0) {
+        ESP_LOGW(TAG, "一言响应无效（%u 字节），改用内置句子", (unsigned) ctx.len);
+        const char *q = HITO_QUOTES[esp_random() % HITO_QUOTE_COUNT];
+        pick_cjk(q, out, cap, HITO_MAX_CJK);
+        bool got = out[0] != '\0';
+        free(body);
+        return got;
     }
     ESP_LOGI(TAG, "拿到一言：%s", out);
+    free(body);
     return true;
 }

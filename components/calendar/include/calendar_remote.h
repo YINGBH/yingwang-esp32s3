@@ -10,7 +10,8 @@
  *   - 拉不到就静默用内置表，日历照样能看
  *
  * 存储格式（紧凑二进制，比存 JSON 省内存，开机不用解析）：
- *   [magic u32][count u16][pool_len u16] + count*{date u32, flags u8, name_off u8} + 名字池
+ *   [magic u32][count u16][pool_len u16] + count*{date u32, flags u8, name_off u16} + 名字池
+ *   （name_off 用 u16：池上限 512，早先用 u8 时偏移 >255 会截断，节日名串位）
  */
 #ifndef _CALENDAR_REMOTE_H_
 #define _CALENDAR_REMOTE_H_

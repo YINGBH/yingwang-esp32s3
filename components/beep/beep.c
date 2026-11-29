@@ -6,7 +6,9 @@
 
 #include "driver/i2s_std.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "nvs.h"
 
@@ -24,6 +26,12 @@ static const char *TAG = "beep";
 #define BEEP_MAX_CYCLES 80
 
 static i2s_chan_handle_t s_tx = NULL;
+/* BUG-22：响铃/按键音/PCM 三个执行体共用 s_tx。
+   用「使用计数 + 互斥锁」管通道：只有最后一个使用者才删通道，
+   避免各自无条件 i2s_del_channel 造成二次删除/空句柄写。 */
+static SemaphoreHandle_t s_i2s_lock = NULL;
+static portMUX_TYPE s_i2s_mux = portMUX_INITIALIZER_UNLOCKED;
+static int s_i2s_users = 0;
 static volatile bool s_stop = false;
 static bool s_tick_mute = false;
 static volatile bool s_active = false;
@@ -66,9 +74,50 @@ int beep_volume(void)
 
 /* ---------------------------------------------------------------- I2S */
 
+/* 锁住 s_tx 的创建/销毁（不覆盖播放过程，播放期间允许多人共用通道） */
+static void i2s_take(void)
+{
+    if (s_i2s_lock == NULL) {
+        /* 首次创建也要防并发：两个任务同时进这里会各建一把锁 */
+        portENTER_CRITICAL(&s_i2s_mux);
+        if (s_i2s_lock == NULL) {
+            s_i2s_lock = xSemaphoreCreateMutex();
+        }
+        portEXIT_CRITICAL(&s_i2s_mux);
+    }
+    if (s_i2s_lock) {
+        xSemaphoreTake(s_i2s_lock, portMAX_DELAY);
+    }
+}
+
+static void i2s_give(void)
+{
+    if (s_i2s_lock) {
+        xSemaphoreGive(s_i2s_lock);
+    }
+}
+
+/* 归还通道使用计数；计数归零才真正 disable + delete（BUG-22） */
+static void release_i2s(void)
+{
+    i2s_take();
+    if (s_i2s_users > 0) {
+        s_i2s_users--;
+    }
+    if (s_i2s_users == 0 && s_tx != NULL) {
+        i2s_channel_disable(s_tx);
+        i2s_del_channel(s_tx);
+        s_tx = NULL;
+    }
+    i2s_give();
+}
+
 static bool ensure_init(void)
 {
+    i2s_take();
     if (s_tx != NULL) {
+        s_i2s_users++;              /* 复用：登记一个新的使用者 */
+        i2s_give();
         return true;
     }
     i2s_chan_config_t cc = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_1, I2S_ROLE_MASTER);
@@ -77,6 +126,7 @@ static bool ensure_init(void)
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "i2s_new_channel: %s", esp_err_to_name(err));
         s_tx = NULL;
+        i2s_give();
         return false;
     }
     i2s_std_config_t sc = {
@@ -100,18 +150,19 @@ static bool ensure_init(void)
         ESP_LOGW(TAG, "I2S 初始化失败: %s", esp_err_to_name(err));
         i2s_del_channel(s_tx);
         s_tx = NULL;
+        i2s_give();
         return false;
     }
+    s_i2s_users = 1;                /* 新建通道：从 1 个使用者开始计数 */
+    i2s_give();
     return true;
 }
 
 static void beep_once(int16_t *chunk, int total, float *phase)
 {
     const float dphase = 2.0f * (float) M_PI * BEEP_FREQ / (float) BEEP_RATE;
+    /* BUG-70：0 = 静音，不能再兜底到 1，否则音量调到 0 仍有声音 */
     float amp = 30000.0f * (float) s_vol / 100.0f;
-    if (amp < 1.0f) {
-        amp = 1.0f;
-    }
 
     int done = 0;
     while (done < total && !s_stop) {
@@ -129,7 +180,13 @@ static void beep_once(int16_t *chunk, int total, float *phase)
             chunk[i * 2 + 1] = v;
         }
         size_t w = 0;
-        i2s_channel_write(s_tx, chunk, (size_t) n * 4, &w, pdMS_TO_TICKS(500));
+        /* BUG-72：写失败必须停下，不能按「已写」推进 */
+        esp_err_t werr = i2s_channel_write(s_tx, chunk, (size_t) n * 4, &w,
+                                           pdMS_TO_TICKS(500));
+        if (werr != ESP_OK) {
+            ESP_LOGW(TAG, "闹钟 I2S 写入失败: %s", esp_err_to_name(werr));
+            break;
+        }
         done += n;
     }
 }
@@ -137,8 +194,8 @@ static void beep_once(int16_t *chunk, int total, float *phase)
 static void beep_task(void *arg)
 {
     (void) arg;
-    s_active = true;
-    s_stop = false;
+    /* BUG-22：s_active / s_stop 改由 beep_alarm_start 在建任务前设置，
+       这里不再重复置位，免得并发启动时两个任务都通过检查 */
 
     if (!ensure_init()) {
         s_active = false;
@@ -168,9 +225,7 @@ static void beep_task(void *arg)
         }
     }
 
-    i2s_channel_disable(s_tx);
-    i2s_del_channel(s_tx);
-    s_tx = NULL;
+    release_i2s();                  /* BUG-22：只归还自己的引用，不越权删通道 */
     s_active = false;
     vTaskDelete(NULL);
 }
@@ -189,10 +244,8 @@ static void tick_task(void *arg)
         return;
     }
     const int total = BEEP_RATE * 20 / 1000;
+    /* BUG-70：音量 0 时 amp=0，直接静音，不再兜底到 800 */
     float amp = 12000.0f * (float) s_vol / 100.0f;
-    if (amp < 800.0f) {
-        amp = 800.0f;
-    }
     const float dphase = 2.0f * (float) M_PI * 2000.0f / (float) BEEP_RATE;
     float phase = 0.0f;
     static int16_t chunk[64 * 2];
@@ -212,14 +265,16 @@ static void tick_task(void *arg)
             chunk[i * 2 + 1] = v;
         }
         size_t w = 0;
-        i2s_channel_write(s_tx, chunk, (size_t) n * 4, &w, pdMS_TO_TICKS(60));
+        /* BUG-72：短写/失败要停下，别当成已播完 */
+        esp_err_t werr = i2s_channel_write(s_tx, chunk, (size_t) n * 4, &w,
+                                           pdMS_TO_TICKS(60));
+        if (werr != ESP_OK) {
+            ESP_LOGW(TAG, "按键音 I2S 写入失败: %s", esp_err_to_name(werr));
+            break;
+        }
         done += n;
     }
-    if (s_tx != NULL) {
-        i2s_channel_disable(s_tx);
-        i2s_del_channel(s_tx);
-        s_tx = NULL;
-    }
+    release_i2s();                  /* BUG-22：只归还引用，不越权删通道 */
     vTaskDelete(NULL);
 }
 
@@ -241,6 +296,14 @@ void beep_tick(void)
     if (beep_alarm_active()) {
         return;
     }
+    /* BUG-71：连击时每次按键都新建一个 3KB 栈任务，
+       快速连按会瞬间堆出十几个任务；50ms 内只响应一次 */
+    static int64_t s_last_tick_us = 0;
+    int64_t now_us = esp_timer_get_time();
+    if (s_last_tick_us != 0 && now_us - s_last_tick_us < 50000) {
+        return;
+    }
+    s_last_tick_us = now_us;
     static bool vol_loaded2 = false;
     if (!vol_loaded2) {
         vol_loaded2 = true;
@@ -281,18 +344,22 @@ void beep_play_pcm(const int16_t *pcm, int samples)
             chunk[i * 2 + 1] = v;
         }
         size_t w = 0;
-        i2s_channel_write(s_tx, chunk, (size_t) n * 4, &w, pdMS_TO_TICKS(500));
+        /* BUG-72：写失败必须停下，不能按「已写」推进 */
+        esp_err_t werr = i2s_channel_write(s_tx, chunk, (size_t) n * 4, &w,
+                                           pdMS_TO_TICKS(500));
+        if (werr != ESP_OK) {
+            ESP_LOGW(TAG, "PCM I2S 写入失败: %s", esp_err_to_name(werr));
+            break;
+        }
         done += n;
     }
-    if (s_tx != NULL) {
-        i2s_channel_disable(s_tx);
-        i2s_del_channel(s_tx);
-        s_tx = NULL;
-    }
+    release_i2s();                  /* BUG-22：只归还引用，不越权删通道 */
 }
 
 void beep_alarm_start(void)
 {
+    /* BUG-22：s_active 必须在建任务前置位，否则连续调用会起两个响铃任务，
+       beep_alarm_stop 只能停掉其中一个，另一个继续响 */
     if (s_active) {
         return;
     }
@@ -301,7 +368,12 @@ void beep_alarm_start(void)
         vol_loaded = true;
         vol_load();
     }
-    xTaskCreate(beep_task, "beep", 3072, NULL, 3, NULL);
+    s_stop = false;
+    s_active = true;                /* 先占位，任务内不再置位 */
+    if (xTaskCreate(beep_task, "beep", 3072, NULL, 3, NULL) != pdPASS) {
+        s_active = false;           /* 创建失败不能把状态卡在"响铃中" */
+        ESP_LOGE(TAG, "闹钟任务创建失败");
+    }
 }
 
 void beep_alarm_stop(void)

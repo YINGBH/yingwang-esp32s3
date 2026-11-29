@@ -13,9 +13,12 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+
+static const char *TAG = "app_state";
 
 static SemaphoreHandle_t s_lock = NULL;
 static app_state_t s_state = APP_ST_BOOT;
@@ -37,15 +40,43 @@ static void unlock(void)
     }
 }
 
+/* BUG-88：按 UTF-8 字符边界截断，避免 snprintf 把半个汉字写进 detail。
+   从截断处往前跳过所有续字节（0x80~0xBF），停在字符起始字节后再截断。 */
+static void copy_detail(char *dst, size_t cap, const char *src)
+{
+    if (cap == 0) return;
+    if (src == NULL) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t n = strlen(src);
+    if (n >= cap) {
+        n = cap - 1;
+        while (n > 0 && ((unsigned char) src[n] & 0xC0) == 0x80) {
+            n--;
+        }
+    }
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
 void app_state_init(void)
 {
     if (s_lock == NULL) {
         s_lock = xSemaphoreCreateMutex();
+        /* BUG-88：创建失败要暴露，别静默退化成无锁 */
+        if (s_lock == NULL) {
+            ESP_LOGE(TAG, "互斥锁创建失败，状态访问退化为无锁");
+        }
     }
+    /* BUG-88：重置也要加锁，否则可能和主循环/串口任务并发，
+       把刚排队的动作清掉或读到半截 detail */
+    lock();
     s_boot_us = esp_timer_get_time();
     s_state = APP_ST_BOOT;
     s_detail[0] = '\0';
     s_actions = 0;
+    unlock();
 }
 
 void app_state_set(app_state_t st, const char *detail)
@@ -53,7 +84,7 @@ void app_state_set(app_state_t st, const char *detail)
     lock();
     s_state = st;
     if (detail != NULL) {
-        snprintf(s_detail, sizeof(s_detail), "%s", detail);
+        copy_detail(s_detail, sizeof(s_detail), detail);
     }
     unlock();
 }
@@ -64,7 +95,7 @@ app_state_t app_state_get(char *detail, size_t cap)
     lock();
     st = s_state;
     if (detail && cap > 0) {
-        snprintf(detail, cap, "%s", s_detail);
+        copy_detail(detail, cap, s_detail);
     }
     unlock();
     return st;

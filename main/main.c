@@ -4,13 +4,15 @@
  * 全本地运行：WiFi → 探测劫持 → 抓 AC 参数 → 取验证码 → 本地识别
  *           → RSA 加密 → 提交登录 → 循环守护
  *
- * 六个界面，UP/DOWN 切换（验证码页只在登录时临时占用）：
+ * 12 屏可翻页，UP/DOWN 切换（另有模型页/验证码页只在特定时机占用）：
  *   1. 状态：WiFi、IP、信号、门户
  *   2. 信息：时间、日期、天气、在线时长、重连次数、流量
  *   3. 时钟：整屏时间，支持背景图
  *   4. 日历：月视图 + 节假日
  *   5. 诊断：板载日志滚动（最近若干条 ESP_LOG，环里取）
  *   6. 系统：版本、运行时长、内存、复位原因、芯片、SSID/IP/信号、账号、AC、模型
+ *   7. 价签 / 8. 倒计时 / 9. 秒表 / 10. 作息 / 11. 统计 / 12. 追踪标签扫描
+ *   （隐藏：13. 模型信息，只能从状态页长按 BOOT 进）
  *
  * BOOT：立即重试；验证码上屏时按 BOOT = 这张识别错了，换一张
  */
@@ -39,6 +41,7 @@
 #include "nvs_flash.h"
 
 #include "app_config.h"
+
 #include "wifi_sta.h"
 #include "portal_client.h"
 
@@ -47,6 +50,7 @@
 #include "bsp_buttons.h"
 #include "audio_level.h"
 #include "time_weather.h"
+#include "hitokoto.h"
 #include "app_state.h"
 #include "config_store.h"
 #include "esl_ble.h"
@@ -81,6 +85,7 @@ typedef enum {
     SC_ALARMS,           /* 作息页：显示 4 个闹钟 + 倒计时 + 秒表（只读汇总） */
     SC_STATS,            /* 统计页：每天登录成功/失败、连续成功天数 */
     SC_TRACKER,          /* 扫描页：手动扫一次 BLE 追踪标签 */
+    
     SC_MODEL,            /* 验证码模型信息：不进翻页循环，只能状态页长按 BOOT 进 */
     SC_CAPTCHA,          /* 不是可循环页面，登录时临时占用 */
     SC_ALARM,            /* 闹钟响铃页：不进翻页循环 */
@@ -105,6 +110,9 @@ static bool              s_clock_full = false;
 static int               s_clock_second = -1;
 static bool              s_clock_invalid_drawn = false;   /* "对时中"只画一次 */
 static char              s_clock_date_last[64] = { 0 };   /* 上次画的日期行 */
+/* 顶部元素的签名：没变就不重画，免得每帧把脏区撑到屏幕顶部 */
+static uint16_t          s_clock_bar_color = 0xFFFF;
+static uint32_t          s_clock_wx_sig = 0;
 
 static volatile bool     s_ui_freeze = false;   /* 截图用：暂停界面刷新 */
 /* 开机阶段：动画 + 连接 WiFi + 首次认证还没走完时，UI 任务不许画界面，
@@ -114,10 +122,23 @@ static volatile bool     s_force_auth = false;  /* 强制走一次门户认证 *
 static volatile bool     s_portal_auth = true;  /* 是否做门户认证（板子负责这天打一次卡） */
 static int s_last_login_day = 0;   /* 上次完成每日登录的日期，20261103 这种 */
 static int s_esl_push_day = 0;     /* 上次推墨水屏的日期 */
+/* 已经推到价签的"天气版本"。天气晚于每日推送到达时，
+   count 会变大 → 作废今日标记重推一次，避免价签永久停在"暂无天气"。 */
 static int64_t  s_esl_try_ms = 0;   /* 上次尝试推墨水屏的时间 */
+/* 每日一言：记录上次换句子的日期，避免同一天重复拉。
+   任务在后台跑（HTTP 吃栈），主循环等它完成再推送，保证推上去的是新句子。
+   done_day 用日期做"完成"标志（0=未完成）：任务在临界区里一次写入，
+   主循环只读这一个变量，避免 running/done 两个 bool 在双核上的竞态窗口。 */
+static int              s_daily_hito_day = 0;
+static int              s_daily_hito_done_day = 0;
+static volatile bool    s_daily_hito_running = false;
+static portMUX_TYPE     s_daily_hito_lock = portMUX_INITIALIZER_UNLOCKED;
 static int s_stuck_cnt = 0;        /* 有 IP 但完全不通的连续次数 */
 static int64_t s_last_ok_probe_ms = 0;  /* 上次探测成功的时间 */
+static int64_t s_last_net_ok_ms = 0;    /* 上次"外网确实通"（探测到门户或已在线） */
+static bool s_net_was_down = false;     /* 刚经历过"有 IP 但外网不通"，用于恢复时清退避 */
 static int64_t s_last_dns_fix_ms = 0;   /* 上次重设 DNS 的时间 */
+static int s_dns_fail_n = 0;            /* DNS 连续失败次数（决定退避档位） */
 static int64_t s_online_since_ms = 0;  /* 本次进入"已认证"的时刻 */
 static int               s_boot3_cnt = 0;      /* 状态页连按 BOOT 计数 */
 static int64_t           s_boot3_ms = 0;       /* 上次按的时间 */
@@ -151,7 +172,7 @@ typedef struct {
 } alarm_t;
 static alarm_t  s_alarms[ALARM_MAX];
 static volatile bool s_alarm_ringing = false;
-static int      s_alarm_last_min = -1;   /* 上次触发过的分钟数，防重复 */
+static int64_t  s_alarm_last_min = -1;   /* 上次触发的 "YYYYMMDD*1440+分钟"，防重复且跨天不失效 */
 
 /* ---- 倒计时 ---- */
 static int      s_timer_state = 0;    /* 0=设置 1=运行 2=暂停 3=到点 */
@@ -172,6 +193,40 @@ static int64_t  s_noise_until_ms = 0;         /* 提醒持续到这个时刻 */
 #define NOISE_SHOW_MS  30000     /* 提醒显示 30 秒 */
 /* 夜间省电：WiFi 大部分时间关闭，整点才开一会儿对时/取天气 */
 static volatile bool     s_night_idle = false;
+
+/* 夜间极简省电显示（和关 WiFi 同一时段 22:00~06:00）：
+   - 背光压到 NIGHT_LITE_BL(10)，黑底只画 HH:MM，不画状态栏/天气/日期/角标
+   - 30 秒查一次、只在分钟变化时才刷屏（正常时钟页是 150ms 一查）
+   - 任意按键临时唤醒 60 秒看正常页面，到点自动回到极简时钟
+   req 由 night_wifi_task 写，on/渲染只在 ui_task 里做，避免跨任务碰帧缓冲 */
+#define NIGHT_LITE_BL        10
+#define NIGHT_LITE_WAKE_MS   (60LL * 1000)
+static volatile bool     s_night_lite_req = false;   /* 夜间任务：该不该开极简模式 */
+static volatile bool     s_night_lite_on = false;    /* UI 侧：当前是否已生效 */
+static bool              s_night_lite_dirty = true;  /* 需要整屏清一次 */
+static int               s_night_lite_min = -1;     /* 上次画的分钟数 */
+static int               s_night_lite_pending_bl = -1; /* >=0：下一帧 flush 后才设这个背光，避免旧画面被点亮 */
+static volatile int64_t  s_night_lite_wake_ms = 0;  /* 临时唤醒截止时刻，0 = 无 */
+/* 按键任务(优先级4)和 UI 任务都会读写 wake_ms；32 位 MCU 上 int64_t 不是原子操作，
+   撕裂成极大值会让整夜都回不到极简，必须进临界区。 */
+static portMUX_TYPE s_night_lite_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static inline void night_lite_wake_set(int64_t t)
+{
+    portENTER_CRITICAL(&s_night_lite_mux);
+    s_night_lite_wake_ms = t;
+    portEXIT_CRITICAL(&s_night_lite_mux);
+}
+
+static inline int64_t night_lite_wake_get(void)
+{
+    portENTER_CRITICAL(&s_night_lite_mux);
+    int64_t v = s_night_lite_wake_ms;
+    portEXIT_CRITICAL(&s_night_lite_mux);
+    return v;
+}
+
+static bool              render_night_lite(void);   /* 返回：这一帧是否真的动了屏 */
 static volatile int      s_boot_pressed = 0;
 /* 最近一次登录用的 AC，系统页显示 */
 static char              s_last_ac[48] = "";
@@ -181,6 +236,24 @@ static char              s_last_ac[48] = "";
 
 /* ---- 电源管理状态（ui_task 和按键回调都要用，放在前面）---- */
 static volatile int64_t s_last_input_ms = 0;   /* 最近一次按键时刻 */
+/* 32 位 MCU 上 int64_t 读写非原子；按键回调任务、batt_low_tick(app_main)、
+   pm_tick(UI) 三处都会碰它，撕裂会让空闲判断偶尔误熄屏。统一走临界区。 */
+static portMUX_TYPE s_last_input_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static inline void last_input_set(int64_t t)
+{
+    portENTER_CRITICAL(&s_last_input_mux);
+    s_last_input_ms = t;
+    portEXIT_CRITICAL(&s_last_input_mux);
+}
+
+static inline int64_t last_input_get(void)
+{
+    portENTER_CRITICAL(&s_last_input_mux);
+    int64_t v = s_last_input_ms;
+    portEXIT_CRITICAL(&s_last_input_mux);
+    return v;
+}
 static bool             s_dimmed = false;        /* 背光已降到 30% */
 static volatile bool    s_screen_off = false;  /* 当前是否息屏 */
 /* 息屏但背光没关（off_bright > 0 的低亮度常显）：画面要继续更新，
@@ -361,7 +434,7 @@ static void batt_low_tick(void)
         if (s_screen_off) {
             pm_wake();
         }
-        s_last_input_ms = now_ms();
+        last_input_set(now_ms());
     }
 }
 
@@ -1101,6 +1174,8 @@ static const char *stats_title(int score)
 
 /* 统计页：今天 / 本周 / 连续成功 / 最近几天明细
    240px 宽只放得下约 20 个 ASCII：长行必须拆，否则右边被切掉（踩过） */
+
+
 static void render_stats(void)
 {
     if (s_force_redraw || !s_stats_drawn) {
@@ -1224,7 +1299,7 @@ static void render_alarms(void)
     }
 
     /* 标题下的分隔线（2px，规范要求结构线不要细于 2px） */
-    bsp_display_fill_rect(0, 44, 240, 45, TH_PANEL);
+    bsp_display_fill_rect(0, 44, 240, 2, TH_PANEL);
 
     /* ---------------- 4 个闹钟 ---------------- */
     static const char *WD = "一二三四五六日";
@@ -1285,7 +1360,7 @@ static void render_alarms(void)
     }
 
     /* ---------------- 分隔线 ---------------- */
-    bsp_display_fill_rect(0, 186, 240, 187, TH_PANEL);
+    bsp_display_fill_rect(0, 186, 240, 2, TH_PANEL);
 
     /* ---------------- 倒计时（次要重点，用 2 倍字号） ---------------- */
     int64_t now = esp_timer_get_time() / 1000;
@@ -1461,7 +1536,12 @@ static int utf8_bytes(unsigned char c)
     if ((c & 0xF0) == 0xE0) {
         return 3;
     }
-    return 4;
+    if ((c & 0xF8) == 0xF0) {
+        return 4;
+    }
+    /* 孤立的续字节 0x80..0xBF（截断串常见）：按 1 字节处理，
+       别当成 4 字节前导，否则 s+=nb 会越过字符串末尾的 '\0' 越界读 */
+    return 1;
 }
 
 /* 按"显示宽度"切块：ASCII 宽 1，中文宽 2；最多切成 max_chunk 块。
@@ -1477,6 +1557,18 @@ static int utf8_chunk(const char *s, int cols, char out[][64], int max_chunk)
         int nb = utf8_bytes((unsigned char) *s);
         int w = (nb >= 3) ? 2 : 1;      /* 中文/全角算 2 位 */
 
+        /* 末尾残缺多字节：实际能拷几个字节就拷几个，按实际消费前进，
+           不能无条件 s += nb 越过 '\0'（会读到字符串外的内存） */
+        int adv = 0;
+        while (adv < nb && s[adv] != '\0') {
+            adv++;
+        }
+        if (adv == 0) {
+            break;
+        }
+        bool truncated = (adv < nb);    /* 末尾残缺：拷完这块就收尾 */
+        nb = adv;
+
         if (col + w > cols) {
             out[n][len] = '\0';
             n++;
@@ -1487,13 +1579,16 @@ static int utf8_chunk(const char *s, int cols, char out[][64], int max_chunk)
             len = 0;
             out[n][0] = '\0';
         }
-        for (int i = 0; i < nb && s[i] != '\0'; i++) {
+        for (int i = 0; i < nb; i++) {
             if (len < 63) {
                 out[n][len++] = s[i];
             }
         }
         col += w;
         s += nb;
+        if (truncated) {
+            break;
+        }
     }
     if (n < max_chunk) {
         out[n][len] = '\0';
@@ -1640,7 +1735,9 @@ static void render_diag(void)
 }
 
 
-static void draw_weather_icon(int ox, int oy, int code)
+/* 有背景图时传 bg_pixels（指向 s_clock_bg 中 24x24 区域），非图标像素用背景图的
+   实际像素；无背景图传 NULL，用 TH_BG。原来固定 TH_BG，在有背景图的时钟页会盖黑方块。 */
+static void draw_weather_icon(int ox, int oy, int code, const uint16_t *bg_pixels)
 {
     enum { S = 24 };
     static uint16_t buf[S * S];
@@ -1653,7 +1750,7 @@ static void draw_weather_icon(int ox, int oy, int code)
 
     for (int y = 0; y < S; y++) {
         for (int x = 0; x < S; x++) {
-            uint16_t c = TH_BG;
+            uint16_t c = bg_pixels ? bg_pixels[y * S + x] : TH_BG;
             if (sun) {
                 int dx = x - 12, dy = y - 12;
                 if (dx * dx + dy * dy <= 36) c = SUN;
@@ -1679,6 +1776,14 @@ static void draw_weather_icon(int ox, int oy, int code)
 
 
 
+/* 时钟页的背景副本（PSRAM，115200 字节）。
+   原来时钟页每跳一秒就 bg_draw() 一次：从 flash 读 115KB + 整屏重画 +
+   整屏 15 带 SPI 推送。240x240 的画面里只有时间/日期那几十行变了，
+   却全屏在动 —— 看上去就是"闪"。改成内存里留一份底图，
+   每秒只把文字区域擦回背景再画字。 */
+static uint16_t *s_clock_bg = NULL;
+static bool s_clock_bg_ok = false;      /* 缓存可用（已成功读过一次） */
+
 static void render_clock(void)
 {
     char buf[64];
@@ -1688,12 +1793,25 @@ static void render_clock(void)
     bool has_bg = bg_has_image();
 
     bool bg_drawn = false;
+    bool full_page = s_clock_full;      /* 这一帧要整页重画（顶部元素也重画） */
     if (s_clock_full) {
         if (has_bg) {
-            bg_draw();
+            /* 整页重画时才需要完整底图；顺便把底图缓存下来
+               （换背景后 s_force_redraw 会再走一次这里，缓存随之更新） */
+            if (s_clock_bg == NULL) {
+                s_clock_bg = heap_caps_malloc(BG_BYTES, MALLOC_CAP_SPIRAM);
+            }
+            s_clock_bg_ok = (s_clock_bg != NULL) &&
+                            (bg_read_pixels(s_clock_bg) == ESP_OK);
+            if (s_clock_bg_ok) {
+                bsp_display_blit(0, 0, 240, 240, s_clock_bg);
+            } else {
+                bg_draw();              /* 缓存拿不到就退回老路，功能不受影响 */
+            }
             bg_drawn = true;
         } else {
             bsp_display_fill_rect(0, 0, 240, 240, TH_BG);
+            s_clock_bg_ok = false;
         }
         s_clock_full = false;
         s_clock_second = -999;      /* 进页面强制整页画一次 */
@@ -1718,14 +1836,21 @@ static void render_clock(void)
         s_clock_second = second_of_day;
     }
 
-    /* 有背景图：不垫黑条，每分钟整张底图重画一次，文字直接压在图上（透明底） */
+    /* 有背景图：不垫黑条，只把文字那几条擦回底图，文字直接压上去（透明底） */
     int bar_y = has_bg ? 148 : 74;
     if (has_bg) {
-        if (!bg_drawn) {
+        if (s_clock_bg_ok) {
+            /* 纯内存拷贝 92 行，不碰 flash */
+            bsp_display_blit(0, bar_y, 240, 240 - bar_y,
+                             s_clock_bg + (size_t) bar_y * 240);
+        } else if (!bg_drawn) {
             bg_draw();
         }
     } else {
-        bsp_display_fill_rect(0, bar_y, 240, 240 - bar_y, bg_color);
+        /* 无背景图：只擦时间+日期那几十行。原来擦 74~240 整块，
+           每秒都在刷大半个屏幕，同样是"看着在闪"的来源之一。
+           84 行 = 时间（84~132）+ 日期（136~152），再留点余量。 */
+        bsp_display_fill_rect(0, bar_y, 240, 84, bg_color);
     }
     int text_bg = has_bg ? -1 : (int) bg_color;
 
@@ -1758,19 +1883,10 @@ static void render_clock(void)
         } else {
             snprintf(datebuf, sizeof(datebuf), "%d月%d日 %s", tw.month, tw.day, day);
         }
-        /* 有背景图时文字是透明底：日期串长度一变，旧字会留残影。
-           变了就把底图重画一遍（一天最多一次）。 */
-        if (has_bg && strcmp(datebuf, s_clock_date_last) != 0) {
-            bg_draw();
-            bg_drawn = true;
-            snprintf(s_clock_date_last, sizeof(s_clock_date_last), "%s", datebuf);
-            /* 底图重画会把时间也盖掉，这里补画一遍 */
-            int tw3 = text_w(buf, 3);
-            int tx3 = (240 - tw3) / 2;
-            int ty3 = bar_y + 4;
-            bsp_display_text(tx3 + 2, ty3 + 2, buf, COLOR_BLACK, -1, 3);
-            bsp_display_text(tx3, ty3, buf, TH_FG, -1, 3);
-        }
+        /* 有背景图时文字是透明底，日期串长度一变就会留残影。
+           现在每秒都会把整条文字区擦回底图，残影不会再出现，
+           这里只记一下字符串，不再整图重画（那是每秒 115KB flash 读取的来源）。 */
+        snprintf(s_clock_date_last, sizeof(s_clock_date_last), "%s", datebuf);
         if (has_bg) {
             int dw = text_w(datebuf, 1);
             bsp_display_text((240 - dw) / 2 + 1, bar_y + 57, datebuf, COLOR_BLACK, -1, 1);
@@ -1780,43 +1896,116 @@ static void render_clock(void)
         bsp_display_text_center(bar_y + 20, "对时中", TH_ACCENT, text_bg, 2);
     }
 
-    /* 顶部 4 像素细条显示门户认证状态：绿=已认证 黄=登录中 红=失败 灰=未连接 */
+    /* 顶部 4 像素细条显示门户认证状态：绿=已认证 黄=登录中 红=失败 灰=未连接。
+       只在颜色变了才画：每帧重画会把脏区撑到屏幕最上面，
+       底下"只刷 6 个带"的优化就白做了。 */
     {
         uint16_t sc;
         state_text(s_state, &sc);
-        bsp_display_fill_rect(0, 0, 240, 4, sc);
+        if (full_page || sc != s_clock_bar_color) {
+            bsp_display_fill_rect(0, 0, 240, 4, sc);
+            s_clock_bar_color = sc;
+        }
     }
 
     {
         bool charging = bsp_power_is_charging();
-        if (tw.weather_valid) {
-            draw_weather_icon(6, 18, tw.code);
-            if (charging) {
-                snprintf(buf, sizeof(buf), "%s %dC 充电", tw.desc, tw.temp_c);
+        /* 天气区签名：把"会变的东西"压成一个数，比逐字段比较更难漏。
+           原来逐字段比，只要有一个字段（比如充电检测脚）每帧抖一下，
+           整个顶部就会每秒重画一次，在有背景图的时钟页上表现为"闪"。 */
+        uint32_t sig = 2166136261u;
+        sig = (sig ^ (uint32_t) (tw.weather_valid ? 1 : 0)) * 16777619u;
+        sig = (sig ^ (uint32_t) (charging ? 1 : 0)) * 16777619u;
+        sig = (sig ^ (uint32_t) tw.code) * 16777619u;
+        sig = (sig ^ (uint32_t) (tw.temp_c + 200)) * 16777619u;
+        for (const char *q = tw.desc ? tw.desc : ""; *q; q++) {
+            sig = (sig ^ (uint32_t) (uint8_t) *q) * 16777619u;
+        }
+        bool wx_changed = full_page || sig != s_clock_wx_sig;
+
+        if (wx_changed) {
+            s_clock_wx_sig = sig;
+
+            /* 重画前先把整条天气区（图标+文字）恢复成底图：
+               文字变短时透明底不会自己擦掉多余字符，会留鬼字；
+               有背景图时"无天气"若直接填黑会在背景上留一块黑方块。 */
+            if (has_bg && s_clock_bg_ok) {
+                bsp_display_blit(4, 16, 228, 26, s_clock_bg + (size_t) 16 * 240 + 4);
+            } else if (!has_bg) {
+                bsp_display_fill_rect(4, 16, 228, 26, bg_color);
+            }
+
+            if (tw.weather_valid) {
+                /* 有背景图时把底图像素传进去，图标外的点保持背景原样 */
+                const uint16_t *icon_bg = (has_bg && s_clock_bg_ok)
+                                          ? s_clock_bg + (size_t) 18 * 240 + 6 : NULL;
+                draw_weather_icon(6, 18, tw.code, icon_bg);
+                if (charging) {
+                    snprintf(buf, sizeof(buf), "%s %dC 充电", tw.desc, tw.temp_c);
+                } else {
+                    snprintf(buf, sizeof(buf), "%s %dC", tw.desc, tw.temp_c);
+                }
+                if (has_bg) {
+                    bsp_display_text(6 + 26 + 1, 22 + 1, buf, COLOR_BLACK, -1, 1);
+                }
+                bsp_display_text(6 + 26, 22, buf, TH_FG, has_bg ? -1 : COLOR_BLACK, 1);
             } else {
-                snprintf(buf, sizeof(buf), "%s %dC", tw.desc, tw.temp_c);
+                /* 没有天气数据：把图标位置擦干净，再按需要显示"充电" */
+                bsp_display_fill_rect(6, 18, 24, 24, has_bg ? COLOR_BLACK : bg_color);
+                if (charging) {
+                    if (has_bg) {
+                        bsp_display_text(7, 23, "充电", COLOR_BLACK, -1, 1);
+                    }
+                    bsp_display_text(6, 22, "充电", TH_OK, has_bg ? -1 : COLOR_BLACK, 1);
+                }
             }
-            if (has_bg) {
-                bsp_display_text(6 + 26 + 1, 22 + 1, buf, COLOR_BLACK, -1, 1);
-            }
-            bsp_display_text(6 + 26, 22, buf, TH_FG, has_bg ? -1 : COLOR_BLACK, 1);
-        } else if (charging) {
-            /* 没天气数据时也要让人知道在充电（放左上，避开右上角的装饰角标） */
-            if (has_bg) {
-                bsp_display_text(7, 23, "充电", COLOR_BLACK, -1, 1);
-            }
-            bsp_display_text(6, 22, "充电", TH_OK, has_bg ? -1 : COLOR_BLACK, 1);
         }
     }
 
-    if (!has_bg) {
+    if (!has_bg && full_page) {
+        /* 这两句是固定提示，只在整页重画时写一次 */
         bsp_display_text_center(164, "网页上传图片可换背景", TH_DIM, bg_color, 1);
         /* 页脚操作提示：时钟页没有标题栏，第一次用的人不知道该按哪个键翻页 */
         bsp_display_text_center(228, "UP/DN 切页 · 长按 BOOT 回状态", TH_DIM, bg_color, 1);
     }
+}
 
+/* ------------------------------------------------ 夜间极简时钟（省电）
+ * 与 22:00~06:00 关 WiFi 同时启用。这里只做一件事：把 HH:MM 画在黑底上。
+ * 不读 flash 背景图、不画天气/日期/状态条/装饰角标，分钟没变就一点都不刷。
+ * 屏幕刷新由调用方在 minutes 变化时执行，空闲时 UI 任务 30 秒才醒一次。 */
+static bool render_night_lite(void)
+{
+    time_weather_t tw;
+    time_weather_get(&tw);
 
+    if (!tw.time_valid) {
+        if (!s_night_lite_dirty) {
+            return false;               /* "对时中"只画一次 */
+        }
+        bsp_display_fill_rect(0, 0, 240, 240, COLOR_BLACK);
+        bsp_display_text_center(112, "对时中", TH_ACCENT, COLOR_BLACK, 2);
+        s_night_lite_dirty = false;
+        return true;
+    }
 
+    int minute = tw.hour * 60 + tw.minute;
+    if (!s_night_lite_dirty && minute == s_night_lite_min) {
+        return false;                   /* 同一分钟不再动屏，省 SPI 和 CPU */
+    }
+    s_night_lite_min = minute;
+    s_night_lite_dirty = false;
+
+    char buf[8];
+    snprintf(buf, sizeof(buf), "%02d:%02d", tw.hour, tw.minute);
+    uint8_t scale = 5;
+    while (scale > 2 && text_w(buf, scale) > 228) {
+        scale--;                        /* 字体太宽就降档，别画出屏外 */
+    }
+    bsp_display_fill_rect(0, 0, 240, 240, COLOR_BLACK);
+    bsp_display_text((240 - text_w(buf, scale)) / 2, 104, buf,
+                     COLOR_WHITE, COLOR_BLACK, scale);
+    return true;
 }
 
 
@@ -2325,7 +2514,7 @@ void ui_noise_test(void)
 
 void ui_goto(int idx)
 {
-    /* 允许串口直接跳到模型页（11），但验证码页不能手动切 */
+    /* 允许串口直接跳到模型页（SC_MODEL = 12），但验证码页不能手动切 */
     if (idx < 0 || idx >= SC_COUNT || idx == SC_CAPTCHA) {
         return;
     }
@@ -2454,19 +2643,82 @@ static void apply_bg_rotate(void)
     }
 }
 
+/* 夜间极简模式的进入/退出只在 UI 任务里做，避免夜间任务直接碰帧缓冲。
+   night_wifi_task 只负责把 s_night_lite_req 和 s_night_idle 翻掉。 */
+static void night_lite_sync(void)
+{
+    bool want = s_night_lite_req && config_night_lite(config_store_get());
+    int64_t now = now_ms();
+    int64_t wake = night_lite_wake_get();
+
+    if (wake != 0 && now >= wake) {
+        /* 用户正在交互就别把他踢走：验证码页、跑着的倒计时/秒表、响着的闹钟，
+           或者最近 60 秒内还在按键（正在翻页看状态/诊断/系统页）。
+           续期 60 秒再查，等他真的走开再回极简。 */
+        int64_t last_in = last_input_get();
+        if (s_screen == SC_CAPTCHA || s_timer_state == 1 ||
+            s_sw_running || s_alarm_ringing ||
+            (last_in != 0 && now - last_in < NIGHT_LITE_WAKE_MS)) {
+            night_lite_wake_set(now + NIGHT_LITE_WAKE_MS);
+            return;
+        }
+        night_lite_wake_set(0);
+        wake = 0;
+        ESP_LOGI(TAG, "夜间临时唤醒结束，回到只显示时间的省电模式");
+    }
+    bool active = want && (wake == 0);
+
+    if (active && !s_night_lite_on) {
+        /* 不保存/恢复旧页面：早上醒来看到时钟页最自然；
+           也不再覆盖用户在临时唤醒 60 秒里翻到的页面。 */
+        s_screen = SC_CLOCK;
+        s_night_lite_on = true;
+        s_night_lite_dirty = true;
+        s_night_lite_min = -1;
+        s_screen_off = false;        /* 夜间是"低亮常显时间"，不是息屏 */
+        s_aod = false;
+        s_bl_level = NIGHT_LITE_BL;
+        /* 先灭背光，等这一帧黑底时间画完再点亮，不然会看到旧画面在低亮下闪一下 */
+        bsp_display_backlight(0);
+        s_night_lite_pending_bl = NIGHT_LITE_BL;
+        s_force_redraw = true;
+        last_input_set(now);
+        ESP_LOGI(TAG, "夜间省电：WiFi 关 + 背光 %d%% + 只显示时间", NIGHT_LITE_BL);
+    } else if (!active && s_night_lite_on) {
+        s_night_lite_on = false;
+        s_night_lite_dirty = true;
+        s_bl_level = -1;             /* 交给 pm_tick 按当前时段重算 */
+        const app_settings_t *c = config_store_get();
+        bsp_display_backlight(0);
+        s_night_lite_pending_bl = c->brightness > 0 ? c->brightness : 80;
+        s_force_redraw = true;
+        last_input_set(now);
+        ESP_LOGI(TAG, "夜间省电模式退出：恢复正常显示");
+    }
+}
+
 static void ui_task(void *arg)
 {
     (void) arg;
     s_ui_task_h = xTaskGetCurrentTaskHandle();
+    /* 按键一按下就通知 UI：极简模式睡 5 秒时也能立刻采样长按 */
+    bsp_buttons_set_notify(s_ui_task_h);
     int last_screen = -1;
     int64_t last_mem_log = 0;
     int64_t last_anti_stick = 0;
 
     while (true) {
+        night_lite_sync();      /* 夜间关 WiFi 时同步进入/退出极简时钟 */
         int sc = s_screen;
 
         if (sc == SC_CAPTCHA) {
-            /* 验证码界面由回调自己画，这里不动 */
+            /* 验证码界面由回调自己画，这里不动。
+               但退出极简时背光被先灭到 0 等重画，得在这里也消费掉 pending，
+               否则验证码这几秒是黑屏，用户看不到码也没法按键。 */
+            if (s_night_lite_pending_bl >= 0) {
+                bsp_display_backlight(s_night_lite_pending_bl);
+                s_night_lite_pending_bl = -1;
+            }
             vTaskDelay(pdMS_TO_TICKS(200));
             continue;
         }
@@ -2499,15 +2751,24 @@ static void ui_task(void *arg)
         /* 残影对策②：亮屏时每 30 分钟整屏翻一次 黑 → 白 → 黑 再重画。
            IPS 面板长时间显示同一幅高对比画面会留下"鬼影"（切页也不消失），
            定期把整屏像素反向充一次电能明显减轻。0 = 关闭。 */
-        if (ANTI_STICK_MIN > 0 && (!s_screen_off || s_aod) &&
+        if (ANTI_STICK_MIN > 0 &&
+            !(s_night_lite_req && config_night_lite(config_store_get())) &&
+            (!s_screen_off || s_aod) &&
             tick_now - last_anti_stick >= (int64_t) ANTI_STICK_MIN * 60 * 1000) {
             last_anti_stick = tick_now;
+            /* 翻转期间关背光：否则用户肉眼可见整屏黑→白→黑闪一下（240ms）。
+               翻转完由 s_force_redraw 下一轮重画，再由 pending_bl 恢复亮度。 */
+            int saved_bl = s_bl_level;
+            bsp_display_backlight(0);
             bsp_display_clear(COLOR_BLACK);
             bsp_display_flush();
             vTaskDelay(pdMS_TO_TICKS(120));
-            bsp_display_clear(TH_FG);
+            /* 第二帧必须是真正的白色：原来用 TH_FG，浅色主题下 TH_FG≈黑，
+               变成黑→黑→重画，失去反向充电的防残影意义。 */
+            bsp_display_clear(COLOR_WHITE);
             bsp_display_flush();
             vTaskDelay(pdMS_TO_TICKS(120));
+            s_night_lite_pending_bl = saved_bl >= 0 ? saved_bl : 80;
             s_force_redraw = true;      /* 下一轮把当前页整页重画 */
             ESP_LOGI(TAG, "防残影：整屏翻转刷新一次");
         }
@@ -2549,6 +2810,43 @@ static void ui_task(void *arg)
             on_button((bsp_button_t) pk, NULL);
         }
 
+        /* 夜间极简时钟：黑底只画 HH:MM。分钟没变就连 flush 都不做；
+           空闲时 30 秒才醒一次查时间（按键/长按会立刻叫醒）。 */
+        if (s_night_lite_on) {
+            if (s_force_redraw) {
+                s_force_redraw = false;
+                s_night_lite_dirty = true;
+            }
+            if (render_night_lite()) {
+                bsp_display_flush();
+            } else {
+                /* 分钟没变时 render 返回 false，但按键/远程命令/验证码回调
+                   可能画过东西标了脏区；不 flush 会积压最长一分钟不显示。
+                   flush 内部有脏区短路，没脏区时不产生任何 SPI 传输。 */
+                bsp_display_flush();
+            }
+            /* 画面已经画好，现在才把背光从 0 提到目标值，避免旧画面闪一下 */
+            if (s_night_lite_pending_bl >= 0) {
+                bsp_display_backlight(s_night_lite_pending_bl);
+                s_night_lite_pending_bl = -1;
+            }
+            /* 闹钟在极简模式也要能响并跳到闹钟页（否则 8 小时里提醒全丢） */
+            alarm_tick();
+            if (s_alarm_ringing) {
+                night_lite_wake_set(now_ms() + NIGHT_LITE_WAKE_MS);
+                s_force_redraw = true;
+                continue;            /* 下一轮 sync 退出极简，显示闹钟页 */
+            }
+            /* 夜间跳过整屏翻转，但推进时间戳，免得退出时立刻补一次黑→白→黑闪屏 */
+            last_anti_stick = tick_now;
+            /* 按键已经请求临时唤醒：立刻让下一轮 sync 处理，别再睡 5 秒 */
+            if (night_lite_wake_get() != 0) {
+                continue;
+            }
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(5000));
+            continue;
+        }
+
         /* 熄屏了就别画了：背光关着，画了也看不见，白耗 SPI 和 CPU。
            低亮度常显（s_aod）例外 —— 那种模式屏幕是亮的，要接着刷新时钟/数据。 */
         if (s_screen_off && !s_aod) {
@@ -2581,6 +2879,7 @@ static void ui_task(void *arg)
             bsp_display_clear(TH_BG);
             s_clock_full = true;      /* 时钟屏整屏重画一次 */
             s_cal_day = -1;           /* 日历屏也重画 */
+            bsp_deco_invalidate();    /* 角标文字被清掉了，下一帧要重画 */
             last_screen = sc;
         }
 
@@ -2649,6 +2948,7 @@ static void ui_task(void *arg)
             render_tracker();
             break;
         }
+        
         case SC_MODEL:
             draw_header("模型", s_state);
             render_model();
@@ -2661,6 +2961,11 @@ static void ui_task(void *arg)
         apply_bg_rotate();
         bsp_deco_draw();          /* 边框 / 角标图标 / 角标文字（可关） */
         bsp_display_flush();
+        /* 退出极简时正常页已经画完，这时才恢复亮度（进入时同理在极简分支里做） */
+        if (s_night_lite_pending_bl >= 0) {
+            bsp_display_backlight(s_night_lite_pending_bl);
+            s_night_lite_pending_bl = -1;
+        }
 
         /* 倒计时/秒表要走到秒、时钟要跟手，其余页面可以慢一点；
            用 ulTaskNotifyTake：按键/长按立刻叫醒，不用等满一个周期 */
@@ -2699,14 +3004,23 @@ static void pm_wake(void)
 {
     s_dimmed = false;
     const app_settings_t *c = config_store_get();
-    bsp_display_backlight(c->brightness > 0 ? c->brightness : 80);
+    /* 夜间极简模式：别被唤醒逻辑把背光拉回 80，那等于白省电。
+       必须同步 s_bl_level：否则 pm_tick 夜间调暗时看到 s_bl_level 还是旧值 20，
+       以为"已经是 20 了"不再设置，背光就整晚卡在按键前的 80%。 */
+    int want_bl = s_night_lite_on ? NIGHT_LITE_BL
+                  : (c->brightness > 0 ? c->brightness : 80);
+    /* 退出极简时背光被先灭到 0 等重画，这里别抢先点亮旧画面 */
+    if (s_night_lite_pending_bl < 0) {
+        bsp_display_backlight(want_bl);
+        s_bl_level = want_bl;
+    }
     if (s_screen_off) {
         s_screen_off = false;
         s_aod = false;                 /* 退出低亮度常显 */
         s_force_redraw = true;         /* 背光关着的时候画面是旧的，唤醒要重画 */
         ESP_LOGI(TAG, "唤醒屏幕");
     }
-    s_last_input_ms = now_ms();
+    last_input_set(now_ms());
     if (PM_PS_DIM_MS) {
         esp_wifi_set_ps(WIFI_PS_NONE);   /* USB 供电，不省电，保证网页秒开 */
     }
@@ -2716,6 +3030,14 @@ static void pm_wake(void)
 static void pm_tick(void)
 {
     const app_settings_t *c = config_store_get();
+
+    /* 夜间极简模式：背光固定 10、只走分钟级刷新，不走自动调暗/熄屏/AOD。
+       临时唤醒的 60 秒里也别 1 分钟不到就熄屏，到点会自己回极简时钟。 */
+    if (s_night_lite_req && config_night_lite(c)) {
+        last_input_set(now_ms());   /* 退出夜间时不要立刻触发 1 分钟熄屏 */
+        return;
+    }
+
     int min = c->screen_off_min;
 
     /* 插着电（充电中）：默认保持常亮；网页里勾了「充电时也熄屏」才继续走省电逻辑 */
@@ -2723,7 +3045,7 @@ static void pm_tick(void)
         if (s_screen_off) {
             pm_wake();
         }
-        s_last_input_ms = now_ms();
+        last_input_set(now_ms());
         return;
     }
 
@@ -2750,7 +3072,7 @@ static void pm_tick(void)
         }
     }
 
-    int64_t idle = now_ms() - s_last_input_ms;
+    int64_t idle = now_ms() - last_input_get();
     int64_t limit = (int64_t) min * 60 * 1000;
 
     /* 快到点前 30 秒先把背光降到 30%，提示"要熄屏了"，也更省电 */
@@ -2830,6 +3152,13 @@ static void esl_pre_task(void *arg)
     (void) arg;
     int64_t last = 0;
     while (true) {
+        /* 夜间关 WiFi 时段不碰 BLE：预渲染会起蓝牙栈 + 刷整个价签，
+           8 小时里白做 96 次，是隐藏的耗电大头。白天恢复后照常。 */
+        if (s_night_idle) {
+            last = now_ms();            /* 别攒着一恢复就立刻补做 */
+            vTaskDelay(pdMS_TO_TICKS(60000));
+            continue;
+        }
         int64_t t = now_ms();
         if (t - last >= 5 * 60 * 1000) {
             esl_state_t es = esl_ble_state();
@@ -2948,6 +3277,37 @@ static void esl_finish_task(void *arg)
     vTaskDelete(NULL);
 }
 
+/* 用户最后一次手动翻页的时刻：登录流程结束时用它判断"该不该自动跳回时钟" */
+static volatile int64_t s_page_key_ms = 0;
+static void note_page_key(void)
+{
+    s_page_key_ms = esp_timer_get_time() / 1000;
+}
+
+/**
+ * 认证流程结束后回到时钟页（默认首页）。
+ *
+ * 只在"页面是固件自己占用的状态页 / 验证码页"时才跳：
+ * 用户如果自己在看统计、诊断、日历，别把他拽走。
+ * 另外 15 秒内手动翻过页也不打扰（刚按下 UP 想看看结果，立刻被跳回去很烦）。
+ */
+static void ui_back_to_clock(void)
+{
+    if (s_screen != SC_STATUS && s_screen != SC_CAPTCHA) {
+        return;
+    }
+    int64_t nm = esp_timer_get_time() / 1000;
+    if (s_page_key_ms != 0 && nm - s_page_key_ms < 15000) {
+        ESP_LOGI(TAG, "刚手动翻过页，暂不跳回时钟页");
+        return;
+    }
+    if (s_screen != SC_CLOCK) {
+        s_screen = SC_CLOCK;
+        s_force_redraw = true;
+        ESP_LOGI(TAG, "认证结束，回到时钟页");
+    }
+}
+
 static void poll_longpress(void)
 {
     static int64_t t0[3];
@@ -2955,7 +3315,6 @@ static void poll_longpress(void)
     static int64_t last_rep[3];      /* 长按连续翻页的上次时间 */
     const bsp_button_t btns[3] = {BSP_BTN_BOOT, BSP_BTN_UP, BSP_BTN_DOWN};
     int64_t now = esp_timer_get_time() / 1000;
-
     if (s_screen == SC_CAPTCHA) {
         t0[0] = t0[1] = t0[2] = 0;
         fired[0] = fired[1] = fired[2] = false;
@@ -2964,6 +3323,11 @@ static void poll_longpress(void)
 
     for (int i = 0; i < 3; i++) {
         if (bsp_buttons_pressed(btns[i])) {
+            /* 长按也先退出极简时钟，否则翻页动作会被极简渲染挡住。
+               整个夜间时段都续期，60 秒窗口里再按键也重新计时。 */
+            if (s_night_lite_req && config_night_lite(config_store_get())) {
+                night_lite_wake_set(now + NIGHT_LITE_WAKE_MS);
+            }
             if (t0[i] == 0) {
                 t0[i] = now;
             } else if (!fired[i] && now - t0[i] > 900) {
@@ -3001,9 +3365,11 @@ static void poll_longpress(void)
                     last_rep[i] = now;
                     if (i == 1) {
                         s_screen = (s_screen + SC_CYCLABLE - 1) % SC_CYCLABLE;
+                        note_page_key();
                         s_long_up = true;
                     } else {
                         s_screen = (s_screen + 1) % SC_CYCLABLE;
+                        note_page_key();
                         s_long_down = true;
                     }
                     s_force_redraw = true;
@@ -3013,8 +3379,10 @@ static void poll_longpress(void)
                 last_rep[i] = now;
                 if (i == 1) {
                     s_screen = (s_screen + SC_CYCLABLE - 1) % SC_CYCLABLE;
+                    note_page_key();
                 } else {
                     s_screen = (s_screen + 1) % SC_CYCLABLE;
+                    note_page_key();
                 }
                 s_force_redraw = true;
             }
@@ -3052,6 +3420,28 @@ static void ext_load(void)
     int32_t ep = 0;
     if (nvs_get_i32(h, "eslpush", &ep) == ESP_OK) {
         s_esl_push_day = (int) ep;
+    }
+    /* 价签画面右上角印着固件版本号。刷完新固件时，如果"今天已推过"的记录还在，
+       每日刷屏不会再触发，屏上就一直停在旧版本 —— 这里比对一下，
+       版本变了就把这个记录作废，等联网后补推一次。
+       （只在版本真的变了时才多闪这一次，平时不会增加刷新） */
+    {
+        char pushed[32] = { 0 };
+        size_t pn = sizeof(pushed);
+        const esp_app_desc_t *ad = esp_app_get_description();
+        const char *cur = (ad && ad->version[0]) ? ad->version : "";
+        if (nvs_get_str(h, "eslver", pushed, &pn) != ESP_OK) {
+            pushed[0] = '\0';
+        }
+        if (cur[0] != '\0' && strcmp(pushed, cur) != 0) {
+            ESP_LOGW(TAG, "价签上还是 '%s'，固件已到 '%s'：今天补推一次",
+                     pushed[0] ? pushed : "(未知)", cur);
+            s_esl_push_day = 0;
+        }
+    }
+    uint8_t eslprt = 0;
+    if (nvs_get_u8(h, "eslprt", &eslprt) == ESP_OK) {
+        esl_ble_set_refresh_partial(eslprt != 0);
     }
     uint8_t pa = 1;
     if (nvs_get_u8(h, "portal", &pa) == ESP_OK) {
@@ -3095,16 +3485,34 @@ void app_set_rotation(int deg)
 }
 
 
+/* 网页/串口改了夜间配置后叫醒 UI，免得等 5 秒轮询才生效 */
+void app_ui_wake(void)
+{
+    if (s_ui_task_h != NULL) {
+        xTaskNotifyGive(s_ui_task_h);
+    }
+}
+
 /* 清掉"今天已推墨水屏"的标记：调完会重新走一次每日刷屏 */
 /* 串口调试用：手动进入/退出夜间休眠（验证关掉后能开回来） */
 void app_wifi_night(bool on)
 {
     if (on) {
         s_night_idle = true;
+        s_night_lite_req = true;
+        night_lite_wake_set(0);
+        if (s_ui_task_h != NULL) {
+            xTaskNotifyGive(s_ui_task_h);
+        }
         wifi_sta_power(false);
         set_state(ST_NOWIFI, "夜间休眠");
     } else {
         s_night_idle = false;
+        s_night_lite_req = false;
+        night_lite_wake_set(0);
+        if (s_ui_task_h != NULL) {
+            xTaskNotifyGive(s_ui_task_h);
+        }
         wifi_sta_power(true);
         set_state(ST_WIFI, "手动开网");
     }
@@ -3130,6 +3538,21 @@ void app_force_auth(void)
        现在直接用当前连接去做认证；真需要重连时由下面的等待逻辑处理。 */
     app_state_request(APP_ACT_RETRY);
     ESP_LOGW(TAG, "收到强制认证请求（不断开 WiFi，直接认证）");
+}
+
+/* 价签刷新方式（实验开关）：0 整屏 01 01 / 1 局部 01 00。
+   只换最后那个控制字，数据照样整屏发，不会花屏。 */
+void app_set_esl_partial(bool on)
+{
+    esl_ble_set_refresh_partial(on);
+    nvs_handle_t h;
+    if (nvs_open(EXT_NS, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, "eslprt", on ? 1 : 0);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+    ESP_LOGW(TAG, "价签刷新方式 -> %s（下次推送生效）",
+             on ? "局部 01 00" : "整屏 01 01");
 }
 
 void app_set_portal_auth(bool on)
@@ -3297,7 +3720,11 @@ static void alarm_tick(void)
         return;
     }
     int cur = tw.hour * 60 + tw.minute;
-    if (cur == s_alarm_last_min) {
+    /* 防重复键必须带日期：只存当日分钟数的话，单个每天闹钟第二天同一分钟
+       会被这里挡掉，永不再响。 */
+    int64_t cur_key = (int64_t) (tw.year * 100 + tw.month) * 100 + tw.day;
+    cur_key = cur_key * 1440 + cur;
+    if (cur_key == s_alarm_last_min) {
         return;
     }
     for (int i = 0; i < ALARM_MAX; i++) {
@@ -3314,7 +3741,7 @@ static void alarm_tick(void)
                 continue;
             }
         }
-        s_alarm_last_min = cur;
+        s_alarm_last_min = cur_key;
         s_alarm_ringing = true;
         s_screen = SC_ALARM;
         s_force_redraw = true;
@@ -3369,6 +3796,13 @@ static void on_button(bsp_button_t btn, void *user)
     (void) user;
 
     pm_wake();          /* 任何按键都先唤醒屏幕 */
+    /* 夜间时段内任何按键都临时唤醒并续期 60 秒。
+       不能只在 s_night_lite_on 时设置：第一次按键后它已经被置 false，
+       窗口内再按键就不会续期，到点会把用户正在看的页面踢走。 */
+    if (s_night_lite_req && config_night_lite(config_store_get())) {
+        night_lite_wake_set(now_ms() + NIGHT_LITE_WAKE_MS);
+        ESP_LOGI(TAG, "夜间按键：临时唤醒 60 秒（WiFi 仍关闭）");
+    }
     if (s_tick_on) {
         beep_tick();    /* 短促按键音（可在网页/串口关掉） */
     }
@@ -3377,16 +3811,25 @@ static void on_button(bsp_button_t btn, void *user)
     }
 
     /* 闹钟在响：任意键按停，这一下不再触发别的动作；
-       长按 BOOT 额外跳回状态页 */
-    if (beep_alarm_active()) {
+       长按 BOOT 额外跳回状态页
+       注意条件必须是 s_alarm_ringing（闹钟逻辑状态），不能用 beep_alarm_active()：
+       蜂鸣器响满 BEEP_MAX_CYCLES(约3分钟)会自动停，之后 beep_alarm_active() 为 false，
+       若用它做前提就再也清不掉 s_alarm_ringing —— alarm_tick 永久 return、UI 卡在闹钟页、
+       夜间极简也因这个标志无限续期回不去。 */
+    if (s_alarm_ringing || beep_alarm_active()) {
         bool to_status = (btn == BSP_BTN_BOOT && s_long_boot);
+        bool was_alarm = s_alarm_ringing;
         beep_alarm_stop();
-        if (s_alarm_ringing) {
+        if (was_alarm) {
             s_alarm_ringing = false;
             s_screen = SC_CLOCK;
             s_force_redraw = true;
         }
-        s_timer_state = 0;
+        /* 只清真正由这次响铃驱动的状态：倒计时到点(state=3)才复位，
+           低电量提示/别的闹钟共用 beep 时不要动正在跑的倒计时。 */
+        if (s_timer_state == 3 || was_alarm) {
+            s_timer_state = 0;
+        }
         s_long_boot = false;
         s_long_up = false;
         s_long_down = false;
@@ -3423,6 +3866,8 @@ static void on_button(bsp_button_t btn, void *user)
         return;
     }
 
+    
+
     /* 倒计时页：BOOT 开始/暂停/继续/复位，UP/DN 加减 1 分钟 */
     if (s_screen == SC_TIMER && !s_force_redraw) {
         int64_t now = esp_timer_get_time() / 1000;
@@ -3451,6 +3896,7 @@ static void on_button(bsp_button_t btn, void *user)
             if (s_timer_state == 1 || s_timer_state == 2) {
                 /* 倒计时在跑：UP/DN 直接翻页，去别的界面看状态 */
                 s_screen = (s_screen + SC_CYCLABLE - 1) % SC_CYCLABLE;
+                note_page_key();
                 return;
             }
             if (s_timer_state == 0 || s_timer_state == 3) {
@@ -3465,6 +3911,7 @@ static void on_button(bsp_button_t btn, void *user)
         if (btn == BSP_BTN_DOWN) {
             if (s_timer_state == 1 || s_timer_state == 2) {
                 s_screen = (s_screen + 1) % SC_CYCLABLE;
+                note_page_key();
                 return;
             }
             if (s_timer_state == 0 || s_timer_state == 3) {
@@ -3522,6 +3969,7 @@ static void on_button(bsp_button_t btn, void *user)
         }
         if (s_screen != SC_CAPTCHA) {
             s_screen = (s_screen + SC_CYCLABLE - 1) % SC_CYCLABLE;
+            note_page_key();
         }
         break;
     case BSP_BTN_DOWN:
@@ -3530,6 +3978,7 @@ static void on_button(bsp_button_t btn, void *user)
         }
         if (s_screen != SC_CAPTCHA) {
             s_screen = (s_screen + 1) % SC_CYCLABLE;
+            note_page_key();
         }
         break;
     default:
@@ -3594,7 +4043,10 @@ static void app_mem_tidy(const char *why)
     }
 }
 
-static void do_login_round(const portal_wlan_t *w)
+/* 返回：这次登录是否成功（OK 或 ALREADY）。
+   调用方（force_auth 分支）要靠它决定要不要补 mark_login_done /
+   刷新"最近联网"时间戳，不能靠猜。 */
+static bool do_login_round(const portal_wlan_t *w)
 {
     ESP_LOGI(TAG, "需要登录 (user_ip=%s ac_ip=%s)", w->wlan_user_ip, w->wlan_ac_ip);
     snprintf(s_last_ac, sizeof(s_last_ac), "%s", w->wlan_ac_ip);
@@ -3605,11 +4057,10 @@ static void do_login_round(const portal_wlan_t *w)
 
     char msg[PORTAL_MAX_MSG] = {0};
     portal_login_t r = portal_login(cfg.user, cfg.password, w, msg, sizeof(msg));
+    bool ok = (r == PORTAL_LOGIN_OK || r == PORTAL_LOGIN_ALREADY);
 
-
-
-    login_note_result(r == PORTAL_LOGIN_OK || r == PORTAL_LOGIN_ALREADY);
-    if (r == PORTAL_LOGIN_OK || r == PORTAL_LOGIN_ALREADY) {
+    login_note_result(ok);
+    if (ok) {
         /* 强制登录（AUTH 命令 / BOOT 三连按）不经过探测的"离线→在线"判断，
            原来这种情况统计里不记，出现"明明登录成功但今日成功 0"。
            这里补记一次，60 秒内不重复。 */
@@ -3624,10 +4075,12 @@ static void do_login_round(const portal_wlan_t *w)
     case PORTAL_LOGIN_OK:
         ESP_LOGI(TAG, "登录成功");
         set_state(ST_ONLINE, "登录成功");
+        ui_back_to_clock();          /* 认证完成回时钟页，别把用户留在状态页 */
         break;
     case PORTAL_LOGIN_ALREADY:
         ESP_LOGI(TAG, "账号已在线：%s", msg);
         set_state(ST_ONLINE, "账号已在线");
+        ui_back_to_clock();
         break;
     case PORTAL_LOGIN_CAPTCHA:
         set_state(ST_ERROR, "验证码错误");
@@ -3643,6 +4096,7 @@ static void do_login_round(const portal_wlan_t *w)
 
     /* 登录流程结束：把残留连接放掉，顺手记一下内存状况 */
     app_mem_tidy("登录后");
+    return ok;
 }
 
 /* 老版本的 app_config.h 里没有这三项：给个兜底，升级后不至于编译不过 */
@@ -3688,6 +4142,8 @@ static void build_defaults(app_settings_t *d)
     d->probe_plugged = 0;       /* 插电仍用 15 秒 */
     d->esl_opts = 0x0F;         /* 价签元素默认全开 */
     d->esl_opts_valid = 0;      /* 默认/老配置：0 仍按全开处理 */
+    d->night_lite = 1;          /* 夜间关 WiFi 时只显示时间、亮度 10 */
+    d->night_lite_valid = 1;    /* 新配置：显式生效（老 blob 读到 0 也按开启） */
 }
 
 
@@ -3798,7 +4254,11 @@ static void night_wifi_task(void *arg)
         struct tm t;
         localtime_r(&now, &t);
 
-        if (t.tm_year >= 120) {
+        /* 必须用 SNTP 精确对过的时间才敢按"当前几点"关 WiFi。
+           如果是 NVS 兜底恢复的估计时间（年份对但时分秒可能差几小时），
+           估计值落在夜里就会误关 WiFi 好几个小时，正好错过早上认证窗口。
+           这种情况宁可不省电，保持 WiFi 开着等 SNTP 校正。 */
+        if (t.tm_year >= 120 && time_weather_is_exact()) {
             int hour = t.tm_hour;
             /* 22:00 ~ 06:00 = 省电时段（用户要求：路由器这时段是关的，
                板子开着也连不上，直接关 WiFi） */
@@ -3808,12 +4268,18 @@ static void night_wifi_task(void *arg)
                 /* 白天：如果夜里关过网，这里重新打开 */
                 if (s_night_idle) {
                     s_night_idle = false;
+                    s_night_lite_req = false;      /* 背光/显示恢复正常 */
+                    night_lite_wake_set(0);
+                    /* UI 可能正在极简模式的 5 秒 sleep 里，叫醒它立刻恢复，别等轮询 */
+                    if (s_ui_task_h != NULL) {
+                        xTaskNotifyGive(s_ui_task_h);
+                    }
                     wifi_sta_power(true);
                     ESP_LOGW(TAG, "06:00 到了：重新打开 WiFi，等联网后自动认证");
                     set_state(ST_WIFI, "早上开网");
                 }
 
-                /* 6 点这一段醒来一次：等联网后对时 + 拉天气 */
+                /* 6 点这一段等联网对时（天气交给 8 点那次），一夜只做一次 */
                 if (hour == 6 && !morning_sync_done) {
                     morning_sync_done = true;
                     for (int i = 0; i < 50 && !wifi_sta_connected(); i++) {
@@ -3823,17 +4289,18 @@ static void night_wifi_task(void *arg)
                     /* 天气改成每天 8 点全量拉，这里不再重复请求 */
                 }
             } else {
-                /* 省电时段：
-                   - 插着电：不省电，WiFi 保持常开；
-                   - 用电池：先把门户认证搞定，认证不上就最多再等 10 分钟，
-                     之后再照常关网（认证优先） */
-                /* 用户要求：22:00~06:00 一律关 WiFi。
-                   路由器夜里是关的，开着只会刷 reason=201。 */
+                /* 22:00~06:00 一律关 WiFi（插着电也一样）：
+                   这个时段路由器基本都是关的，开着只会一直刷 reason=201，
+                   既费电又刷满日志。想夜里也保持在线就别用自动登录场景。 */
                 if (!s_night_idle) {
                     s_night_idle = true;
+                    s_night_lite_req = true;       /* 关 WiFi 的同时切到极简时钟 */
+                    if (s_ui_task_h != NULL) {
+                        xTaskNotifyGive(s_ui_task_h);   /* 立刻进极简，别等 5 秒 */
+                    }
                     wifi_sta_power(false);
                     set_state(ST_NOWIFI, "夜间休眠");
-                    ESP_LOGW(TAG, "22:00~06:00 省电：已关闭 WiFi");
+                    ESP_LOGW(TAG, "22:00~06:00 省电：已关闭 WiFi，屏幕只显示时间");
                 }
 
                 morning_sync_done = false;
@@ -3898,6 +4365,11 @@ static void login_note_result(bool ok)
         }
         s_login_fail_streak = 0;
         s_login_backoff_until = 0;
+        /* 认证成功就把 5 分钟节流也清掉。
+           原来只有"网络从不通变通"才清（login_note_net_ok），
+           验证码错/密码错这类"门户可达但登录失败"永远不会触发那条路径，
+           结果成功一次后还要白等满 5 分钟才记得住"今天已登录"。 */
+        s_last_login_try_ms = 0;
         return;
     }
     if (s_login_fail_streak < 6) {
@@ -3912,6 +4384,64 @@ static void login_note_result(bool ok)
                             + (int64_t) steps[idx] * 1000;
     ESP_LOGW(TAG, "自动登录失败第 %d 次，%d 秒内不再尝试",
              s_login_fail_streak, steps[idx]);
+}
+
+/* 网络"从不通变成通"时调用：立刻解除退避和节流。
+   典型场景就是早上 6 点——路由器还没出网，认证连失败 6 次退避 30 分钟；
+   等宽带在 6:10 通了，原来还要干等到 6:30 才重试。现在一探测通就立刻能登。
+   只在"之前确实断过"时才调用（见 s_net_was_down），所以不会把门户刷爆。 */
+static void login_note_net_ok(void)
+{
+    if (s_login_fail_streak > 0) {
+        ESP_LOGI(TAG, "网络已恢复，清除登录退避（之前连续失败 %d 次）",
+                 s_login_fail_streak);
+    }
+    s_login_fail_streak = 0;
+    s_login_backoff_until = 0;
+    s_last_login_try_ms = 0;       /* 顺手清掉"每天最多 5 分钟一次"的节流 */
+}
+
+/* 每日一言：后台任务拉一句，写回 esl_text 并更新价签 UI 缓冲。
+   HTTP 吃栈，单独 8KB 任务跑（和串口 HITO 命令同一套逻辑，只是不回 JSON）。
+   完成后置 s_daily_hito_done，主循环据此放行每日刷屏——保证推上去的是新句子。 */
+static void daily_hito_task(void *arg)
+{
+    (void) arg;
+    char sentence[96];
+    bool ok = hitokoto_fetch(sentence, sizeof(sentence));
+    if (ok) {
+        /* save 前才重新快照，只改 esl_text 一个字段：
+           拉取要几十秒，用任务开始时的旧快照整体 save 会回滚期间网页/串口
+           改的配置（比如用户刚 SET daily_hito=0），这里避免 lost update。 */
+        app_settings_t cfg;
+        config_store_snapshot(&cfg);
+        strlcpy(cfg.esl_text_long, sentence, sizeof(cfg.esl_text_long));
+        cfg.esl_text_long_valid = 1;
+        if (config_store_save(&cfg) == ESP_OK) {
+            esl_ble_set_ui(cfg.esl_layout, config_esl_opts(&cfg), cfg.esl_text_long);
+            ESP_LOGI(TAG, "每日一言已更新：%s", sentence);
+        } else {
+            ESP_LOGW(TAG, "每日一言保存失败，沿用旧句子");
+        }
+    } else {
+        /* 拉不到（极端：四级兜底全失败）就沿用旧句子，别让今日刷屏卡住 */
+        ESP_LOGW(TAG, "每日一言拉取失败，沿用旧句子");
+    }
+    /* 一次原子提交：清 running + 记完成日期。主循环只读 done_day，
+       双核上不会出现"running 已清但 done 还没置"导致重复启动的窗口。
+       必须用本地日期 YYYYMMDD（和主循环的 today/s_esl_push_day 同源）：
+       用 time(NULL)/86400 的 UTC 天序号会在本地 08:00 翻转，与本地 00:00
+       的推屏日期错配，导致次日 00:00~08:00 漏换一言。 */
+    time_t done_now = time(NULL);
+    struct tm done_tm;
+    localtime_r(&done_now, &done_tm);
+    int done_day = (done_tm.tm_year + 1900) * 10000
+                   + (done_tm.tm_mon + 1) * 100 + done_tm.tm_mday;
+    portENTER_CRITICAL(&s_daily_hito_lock);
+    s_daily_hito_running = false;
+    s_daily_hito_done_day = done_day;
+    portEXIT_CRITICAL(&s_daily_hito_lock);
+    vTaskDelete(NULL);
 }
 
 static void daily_login_check(void)
@@ -4044,7 +4574,7 @@ void app_main(void)
     bsp_theme_ensure_readable(bg_has_image());
     bsp_deco_set(cfg.deco_border, cfg.deco_icon, cfg.deco_tag);
     /* 墨水屏界面：0 选项 = 旧配置，用默认全开 */
-    esl_ble_set_ui(cfg.esl_layout, config_esl_opts(&cfg), cfg.esl_text);
+    esl_ble_set_ui(cfg.esl_layout, config_esl_opts(&cfg), config_esl_text(&cfg));
     /* 主题昼夜 / 背景轮换：运行时直接读 config（下面 apply_* 里读） */
 
     usb_console_init();                      /* USB 串口网页（Web Serial）命令行 */
@@ -4082,7 +4612,7 @@ void app_main(void)
     xTaskCreate(cal_refresh_task, "cal", 8192, NULL, 3, NULL);
 
     bsp_display_backlight(cfg.brightness);
-    s_last_input_ms = now_ms();          /* 电源管理：从现在开始算空闲 */
+    last_input_set(now_ms());          /* 电源管理：从现在开始算空闲 */
     /* 关掉省电：这颗路由器的信标间隔 102ms，modem sleep 下
    每次收发都要等信标，网页会慢到打不开 */
     esp_wifi_set_ps(WIFI_PS_NONE);
@@ -4139,7 +4669,18 @@ void app_main(void)
             memset(&bw, 0, sizeof(bw));
             portal_probe_t pr = portal_probe(&bw);
             if (pr == PORTAL_NEED_LOGIN) {
-                do_login_round(&bw);
+                /* 开机认证成功必须 mark_login_done：
+                   现在登录成功会清 5 分钟节流，不记"今天已登"的话，
+                   time_weather_start 对时成功后 daily_login_check 立刻看到
+                   "今天没登过 + 节流已清"→ 几十秒内又白认证一遍。
+                   mark_login_done 内部按日期幂等，重复调用无害。 */
+                if (do_login_round(&bw)) {
+                    mark_login_done();
+                    int64_t bok = esp_timer_get_time() / 1000;
+                    s_last_ok_probe_ms = bok;
+                    s_last_net_ok_ms = bok;
+                    s_net_was_down = false;
+                }
                 pr = portal_probe(&bw);
             }
             if (pr == PORTAL_ONLINE) {
@@ -4157,6 +4698,8 @@ void app_main(void)
     }
 
     time_weather_start(cfg.lat, cfg.lon, cfg.city);
+
+    
 
     /* 验证码上屏 */
     portal_set_captcha_callback(on_captcha, NULL);
@@ -4180,10 +4723,16 @@ void app_main(void)
                 vTaskDelay(pdMS_TO_TICKS(300));
                 esp_restart();
             }
-            if (night_acts & ~APP_ACT_REBOOT) {
-                app_state_request(night_acts & ~APP_ACT_REBOOT);  /* 别的动作留到白天 */
+            /* 只重投真正需要白天做的动作。RECONNECT/RETRY 留着有意义，
+               REDRAW 之类在 WiFi 关着的夜里重画纯属浪费，直接丢弃，
+               免得攒了一夜白天集中消费触发多余重连。 */
+            if (night_acts & (APP_ACT_RECONNECT | APP_ACT_RETRY)) {
+                app_state_request(night_acts & (APP_ACT_RECONNECT | APP_ACT_RETRY));
             }
-            vTaskDelay(pdMS_TO_TICKS(5000));
+            /* 夜间 WiFi 本来就是固件主动关的，别在早上开网后误报一次掉线统计 */
+            was_connected = false;
+            /* 夜间屏幕 30 秒才刷一次，主循环也没必要 5 秒醒一次 */
+            vTaskDelay(pdMS_TO_TICKS(30000));
             continue;
         }
 
@@ -4197,6 +4746,21 @@ void app_main(void)
         }
         if (acts & APP_ACT_RECONNECT) {
             need_wifi_reload = true;
+        }
+        if (acts & APP_ACT_WIFI_FORCE) {
+            /* 手动点了「重连 WiFi」：不能走 reload —— 它的去抖会以
+               "凭据没变且还连着"为由直接返回，用户看到的就是"点了没反应"。
+               这里显式断开重连，30 秒节流防住连点/网页自动重发。 */
+            static int64_t s_force_ms = 0;
+            int64_t nmf = esp_timer_get_time() / 1000;
+            if (s_force_ms == 0 || nmf - s_force_ms >= 30000) {
+                s_force_ms = nmf;
+                ESP_LOGW(TAG, "收到手动重连请求，断开重连 WiFi");
+                set_state(ST_WIFI, "手动重连");
+                wifi_sta_force_reconnect();
+            } else {
+                ESP_LOGW(TAG, "手动重连请求太频繁（30 秒内重复），忽略");
+            }
         }
         if (acts & APP_ACT_RETRY) {
             ESP_LOGI(TAG, "收到重试请求");
@@ -4229,15 +4793,34 @@ void app_main(void)
         /* ---- 连接状态 ---- */
         bool connected = wifi_sta_connected();
 
-        /* 内存看门狗：内部内存掉到 15KB 以下就重启（反复重连/BLE 会漏）。
+        /* 内存看门狗：真正卡死 TLS/BLE 的是"最大连续块"不足，不是总空闲。
+           真机见过空闲 66KB 但最大块只剩 31KB，天气 EAGAIN、价签推不上去，
+           而老判据（hfree<15K）永远不触发。改成双条件：
+           - 总空闲 < 15K：极低，必重启
+           - 最大块 < 20K 持续 5 分钟：严重碎片，重启自救
            推价签期间 BLE 会临时占 70KB+，这期间不判。 */
         {
+            static int64_t frag_since = 0;
             size_t hfree = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+            size_t hblock = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
             bool esl_busy = (esl_ble_state() == ESL_PUSHING || esl_ble_state() == ESL_SCANNING);
+            int64_t tnow = now_ms();
             if (hfree < 15000 && !esl_busy) {
                 ESP_LOGE(TAG, "内部内存只剩 %u 字节，重启板子", (unsigned) hfree);
                 vTaskDelay(pdMS_TO_TICKS(300));
                 esp_restart();
+            }
+            if (hblock < 20000 && !esl_busy) {
+                if (frag_since == 0) {
+                    frag_since = tnow;
+                } else if (tnow - frag_since > 5 * 60 * 1000) {
+                    ESP_LOGE(TAG, "内存碎片：最大连续块只剩 %u 字节（5 分钟未恢复），重启板子",
+                             (unsigned) hblock);
+                    vTaskDelay(pdMS_TO_TICKS(300));
+                    esp_restart();
+                }
+            } else {
+                frag_since = 0;
             }
         }
 
@@ -4266,7 +4849,10 @@ void app_main(void)
 
         /* ---- 早高峰看门狗（06:00~07:30）----
            路由器刚开机时经常"关联成功又被踢"，一直对着同一个 AP 重试没用。
-           这里连续 30 分钟没拿到 IP，就把 WiFi 驱动整个重启一次继续试。 */
+           连续 30 分钟「没拿到 IP」或「有 IP 但外网一直不通」，就把 WiFi 驱动
+           整个重启一次继续试。
+           以前只判前一种：6 点能拿到 IP、但 DNS 还没起来时它一次都不动作，
+           板子对着一个半死的连接干等到 7:30（2026-11-25 实测就是这个形态）。 */
         {
             static int64_t s_wifi_down_ms = 0;
             time_t nowt = time(NULL);
@@ -4275,13 +4861,17 @@ void app_main(void)
             bool morning = (nowt > 1600000000L) &&
                            (tmw.tm_hour == 6 || (tmw.tm_hour == 7 && tmw.tm_min < 30));
             int64_t nm = esp_timer_get_time() / 1000;
+            bool ip_ok = (wifi_sta_ip()[0] != '\0');
+            bool net_ok = ip_ok && s_last_net_ok_ms != 0 &&
+                          (nm - s_last_net_ok_ms < 30 * 60 * 1000);
 
-            if (wifi_sta_ip()[0] != '\0' || !morning || s_night_idle) {
+            if (!morning || s_night_idle || net_ok) {
                 s_wifi_down_ms = 0;
             } else if (s_wifi_down_ms == 0) {
                 s_wifi_down_ms = nm;
             } else if (nm - s_wifi_down_ms >= 30 * 60 * 1000) {
-                ESP_LOGE(TAG, "早上 30 分钟没连上 WiFi，硬重启 WiFi 再试");
+                ESP_LOGE(TAG, "早上 30 分钟没真正联网（%s），硬重启 WiFi 再试",
+                         ip_ok ? "有 IP 但外网不通" : "没拿到 IP");
                 wifi_sta_hard_restart();
                 s_wifi_down_ms = nm;       /* 再来一轮 30 分钟 */
             }
@@ -4306,28 +4896,56 @@ void app_main(void)
              * 策略（和手机端一致）：
              *   目标热点不在附近 → 安静等着，不空转重连
              *   在附近 → 重连，最多等 30 秒拿 IP
+             *
+             * 注意 wifi_sta_target_rssi() 有三个"非普通值"，不能一律当成
+             * 「不在附近」——扫描要切信道，会把握手打断，误判过一次：
+             *   BUSY    正在关联，扫描会打断它 → 让驱动自己走完
+             *   UNKNOWN 扫描没成功，其实什么都没看到 → 仍然去连
+             *   ABSENT  确实扫不到，还要再对上 reason=201 才算数
              */
             app_settings_t cf;
             config_store_snapshot(&cf);
             int8_t rssi = wifi_sta_target_rssi(cf.wifi_ssid);
-            if (rssi <= -120) {
-                /* 刚开机时 STA 可能正在关联，扫描会被驱动拒绝（返回 -120），
-                   此时判定不在附近是错的，会让状态卡住、长时间不探测。 */
+
+            if (rssi == WIFI_RSSI_BUSY) {
+                /* 正在关联：别插手脚，等驱动把这一轮走完 */
+                vTaskDelay(pdMS_TO_TICKS(2000));
+                continue;
+            }
+            if (rssi == WIFI_RSSI_UNKNOWN) {
                 if (esp_timer_get_time() / 1000 < 25000) {
+                    /* 开机早期驱动还在初始化，等它自己连上 */
                     vTaskDelay(pdMS_TO_TICKS(2000));
                     continue;
                 }
-                set_state(ST_NOWIFI, "目标不在附近");
-                if (!absent_logged) {
-                    ESP_LOGI(TAG, "附近没有 %s，等着（不重连）", cf.wifi_ssid);
-                    absent_logged = true;
+                /* 扫描被拒 ≠ 不在附近：往下照常重连 */
+            } else if (rssi == WIFI_RSSI_ABSENT) {
+                int lr = wifi_sta_last_reason();
+                if (lr != 201) {
+                    /* 扫不到，但上次断开不是 NO_AP_FOUND（201）：
+                       203/204/15/8 都意味着 AP 就在附近，只是没连上。
+                       最可能是扫描自己把关联打断了，或者刚好赶上 AP 换信道。
+                       这种情况下"安静等着"会把故障放大成 60 秒不动。 */
+                    ESP_LOGW(TAG, "扫描没看到 %s，但上次断开 reason=%d"
+                             "（不像是不在附近），照样重连", cf.wifi_ssid, lr);
+                } else {
+                    set_state(ST_NOWIFI, "目标不在附近");
+                    if (!absent_logged) {
+                        ESP_LOGI(TAG, "附近没有 %s（reason=201），等着（不重连）",
+                                 cf.wifi_ssid);
+                        absent_logged = true;
+                    }
+                    vTaskDelay(pdMS_TO_TICKS(ABSENT_WAIT_S * 1000));
+                    continue;
                 }
-                vTaskDelay(pdMS_TO_TICKS(ABSENT_WAIT_S * 1000));
-                continue;
             }
             absent_logged = false;
             char b[48];
-            snprintf(b, sizeof(b), "重连 %d dBm", rssi);
+            if (rssi > WIFI_RSSI_ABSENT) {
+                snprintf(b, sizeof(b), "重连 %d dBm", rssi);
+            } else {
+                snprintf(b, sizeof(b), "重连（信号未知）");
+            }
             set_state(ST_WIFI, b);
             wifi_sta_reload(cf.wifi_ssid, cf.wifi_pass);
             wait_for_wifi(30000);
@@ -4345,12 +4963,31 @@ void app_main(void)
         }
         daily_login_check();           /* 每天一次的主动登录 */
 
-        /* DNS 解析失败 → 立刻重设 DNS（lwIP 里的服务器条目会莫名失效） */
+        /* 刚拿到 IP：这里补设 DNS（事件回调只置了标志，见 wifi_sta.h 的说明） */
+        if (wifi_sta_take_dns_dirty()) {
+            wifi_sta_reapply_dns();
+        }
+
+        /* DNS 解析失败 → 换一个候选。但**要退避**：
+           6 点那次的现象是路由器压根没出网，DNS 换到哪个都一样，
+           每 30 秒换一次只是持续扰动 lwIP 的 dns 表（历史上见过
+           "unknown dns_table entry state" 的 panic），还占 CPU。
+           改成 30s → 60s → 120s → 300s 封顶，探测一旦成功就复位。 */
         if (portal_take_dns_failed()) {
+            s_net_was_down = true;      /* 解析不了 = 出口有问题，恢复后要清退避 */
+            static const int dns_backoff_s[] = { 30, 60, 120, 300 };
+            int bi = s_dns_fail_n;
+            if (bi > 3) {
+                bi = 3;
+            }
             int64_t nowd = esp_timer_get_time() / 1000;
-            if (nowd - s_last_dns_fix_ms > 30000) {
+            if (nowd - s_last_dns_fix_ms > (int64_t) dns_backoff_s[bi] * 1000) {
                 s_last_dns_fix_ms = nowd;
-                ESP_LOGW(TAG, "检测到 DNS 解析失败，换下一个 DNS 候选");
+                if (s_dns_fail_n < 99) {
+                    s_dns_fail_n++;
+                }
+                ESP_LOGW(TAG, "检测到 DNS 解析失败（连续 %d 次），换下一个候选，下次至少等 %d 秒",
+                         s_dns_fail_n, dns_backoff_s[bi]);
                 wifi_sta_dns_rotate();
             }
         }
@@ -4382,8 +5019,16 @@ void app_main(void)
         /* 手动要求强制认证：不管探测怎么说，都直接走一遍门户登录。
            典型场景：你知道网络断了/认证过期，想立刻重登一次。 */
         if (s_force_auth) {
+            /* 一次性请求：进来就消费掉，失败后靠下面的短重试节流再来，
+               不能留着 true 让主循环每轮都傻等 30 秒 WiFi 刷爆门户。 */
             s_force_auth = false;
             ESP_LOGW(TAG, "强制认证请求（探测结果=%d）", (int) probe);
+
+            /* 请求没走到 do_login_round 就失败时，把 5 分钟节流缩到 1 分钟：
+               平时成功/失败由 login_note_result 管退避，这里只是别让一次
+               "WiFi 还没连上"浪费掉整整 5 分钟的早高峰窗口。 */
+            int64_t retry_now = esp_timer_get_time() / 1000;
+            s_last_login_try_ms = retry_now - 4 * 60 * 1000;
 
             /* WiFi 没连上就先等它（最多 30 秒），否则发什么都白搭 */
             int waited = 0;
@@ -4405,20 +5050,41 @@ void app_main(void)
                 if (!portal_refresh_params(&w)) {
                     set_state(ST_ERROR, "拿不到门户参数");
                     vTaskDelay(pdMS_TO_TICKS(5000));
-                    continue;
+                    continue;       /* s_force_auth 已消费，1 分钟后由 daily_login 重试 */
                 }
             }
             ESP_LOGW(TAG, "开始强制门户认证（user_ip=%s ac_ip=%s）",
                      w.wlan_user_ip, w.wlan_ac_ip);
             set_state(ST_LOGIN, "强制认证");
-            do_login_round(&w);
+            bool login_ok = do_login_round(&w);
+
+            /* 强制认证成功后，下面 PORTAL_ONLINE 的整段会 continue 跳过，
+               这里必须自己补上：标记今天已登录 + 刷新"最近联网"时间戳。
+               否则早高峰看门狗以为 30 分钟没联网，6:30 硬重启一个刚登好的 WiFi。
+               失败时什么都不做：保留退避（login_note_result 已设置），下一轮再试。 */
+            if (login_ok) {
+                int64_t fok = esp_timer_get_time() / 1000;
+                s_last_ok_probe_ms = fok;
+                s_last_net_ok_ms = fok;
+                s_net_was_down = false;
+                mark_login_done();
+            }
             vTaskDelay(pdMS_TO_TICKS(3000));
             continue;
         }
 
         if (probe == PORTAL_ONLINE) {
             s_last_ok_probe_ms = esp_timer_get_time() / 1000;
+            s_last_net_ok_ms = s_last_ok_probe_ms;
             s_stuck_cnt = 0;
+            if (s_dns_fail_n != 0) {
+                ESP_LOGI(TAG, "网络恢复，DNS 退避档位清零（之前连续失败 %d 次）", s_dns_fail_n);
+                s_dns_fail_n = 0;
+            }
+            if (s_net_was_down) {
+                s_net_was_down = false;
+                login_note_net_ok();
+            }
             mark_login_done();      /* 已在线 = 今天的登录任务已完成 */
 
             /* 每天第一次连上网之后，刷新一次墨水屏。
@@ -4434,10 +5100,64 @@ void app_main(void)
                             + (tm_now2.tm_mon + 1) * 100 + tm_now2.tm_mday;
                 int64_t online_ms = (esp_timer_get_time() / 1000) - s_online_since_ms;
                 int64_t now_m = esp_timer_get_time() / 1000;
+
+                /* 天气必须就绪才推送：下面的 wx_ready 门禁保证不会推"暂无天气"，
+                   推成功就记账、当天不再重试。天气晚到的场景由 wx_ready 处理
+                   （没到就等下一轮，不记账），不需要在这里作废今日标记——
+                   否则天气每小时刷新都会触发一次重复推屏（BLE 抢 2.4G、耗电）。 */
+
+                /* 每日一言：今天第一次推送前，先把价签上那行字换成新的一言。
+                   任务在后台跑（HTTP 吃栈），没完成前先不推，等下一轮循环——
+                   这样推上去的就是新句子，不用为换句子多刷一次屏。 */
+                /* 和任务里的 done_day 同源：都用本地日期 YYYYMMDD（today），
+                   不要用 now_t/86400 的 UTC 天序号——它本地 08:00 才翻转，
+                   会和本地 00:00 的推屏日期错配，次日早晨漏换一言。 */
+                bool hito_ready = true;
+                /* 今天已经推过屏（重启恢复的 eslpush）就不再拉，避免拉了却不上屏、
+                   网页显示新句子而价签还是旧句子的不一致。 */
+                if (config_daily_hito(config_store_get()) && s_esl_push_day != today &&
+                    s_daily_hito_day != today) {
+                    bool done, running;
+                    portENTER_CRITICAL(&s_daily_hito_lock);
+                    done = (s_daily_hito_done_day == today);
+                    running = s_daily_hito_running;
+                    portEXIT_CRITICAL(&s_daily_hito_lock);
+                    if (done) {
+                        s_daily_hito_day = today;   /* 任务已完成（成功或兜底沿用旧句） */
+                    } else if (!running) {
+                        running = true;
+                        s_daily_hito_running = true;
+                        /* 12KB：HTTPS 兜底源要做 mbedTLS 握手，8KB 水位偏低 */
+                        if (xTaskCreate(daily_hito_task, "dyhito", 12288, NULL, 2, NULL) != pdPASS) {
+                            s_daily_hito_running = false;
+                            s_daily_hito_day = today;  /* 创建失败：跳过，别把刷屏卡死 */
+                            ESP_LOGW(TAG, "每日一言任务创建失败，沿用旧句子");
+                        }
+                    }
+                    if (s_daily_hito_day != today) {
+                        hito_ready = false;            /* 还在拉，下一轮再看 */
+                    }
+                }
+
                 /* 失败后 10 分钟再试一次；成功后今天不再推 */
-                if (s_esl_push_day != today && online_ms > 30000 &&
+                if (hito_ready && s_esl_push_day != today && online_ms > 30000 &&
                     (s_esl_try_ms == 0 || now_m - s_esl_try_ms >= 10 * 60 * 1000)) {
-                    s_esl_try_ms = now_m;
+                    /* 注意：10 分钟节流只在真正尝试推送时才启动。天气没到就不推、
+                       也不记账，更不能启动节流——否则天气 1 分钟后到达也要干等 10 分钟。 */
+                    /* 天气还没到就不推：推上去也是"暂无天气"，
+                       而且成功会记账导致当天再无机会。等下一轮。
+                       用 wx_ready 控制，不能用 continue（会跳过下面的 delay 忙循环）。 */
+                    bool wx_ready = true;
+                    {
+                        time_weather_t tw_push;
+                        time_weather_get(&tw_push);
+                        if (!tw_push.weather_valid) {
+                            wx_ready = false;
+                            ESP_LOGW(TAG, "每日刷屏：天气还没拉到，稍后再推（不记账）");
+                        }
+                    }
+                    if (wx_ready) {
+                    s_esl_try_ms = now_m;   /* 真要推了才开始节流计时 */
                     ESP_LOGW(TAG, "每日刷屏：今天(%d)第一次连上网，刷新墨水屏", today);
                     /* BLE 起来要一块 60KB 左右的连续内部内存。登录刚结束时
                        碎片多（实测空闲 82KB 但最大块只有 34KB），先整理一下
@@ -4459,7 +5179,7 @@ void app_main(void)
                        推完先等 3 秒让射频稳住，再继续探测。 */
                     vTaskDelay(pdMS_TO_TICKS(3000));
                     if (er == ESP_OK) {
-                        /* 只有真的推成功才记账 */
+                        /* 只有真的推成功才记账，当天不再重试 */
                         s_esl_push_day = today;
                         nvs_handle_t hh;
                         if (nvs_open(EXT_NS, NVS_READWRITE, &hh) == ESP_OK) {
@@ -4470,6 +5190,7 @@ void app_main(void)
                     } else {
                         ESP_LOGW(TAG, "推送没成功，10 分钟后再试");
                     }
+                    } /* wx_ready */
                 }
             }
             /* 只在"离线→在线"时记一次，且最少隔 60 秒：网络抖动不会刷爆计数 */
@@ -4506,6 +5227,7 @@ void app_main(void)
         if (probe == PORTAL_UNREACHABLE) {
             /* 有 IP 却完全不通：常见于 lwIP/DNS 卡死（今天实测卡了 4 小时）。
                自己不会恢复，需要主动重连甚至重启。 */
+            s_net_was_down = true;      /* 记下来：等外网恢复时清退避 */
             if (wifi_sta_ip()[0] != '\0') {
                 s_stuck_cnt++;
                 if (s_stuck_cnt == 8) {
@@ -4535,6 +5257,18 @@ void app_main(void)
             continue;
         }
 
+        /* 探测已经能拿到门户页面，说明外网刚恢复：先把退避/节流清掉，
+           否则这一轮会被下面的 backoff 直接挡掉。 */
+        s_last_net_ok_ms = esp_timer_get_time() / 1000;
+        /* 看门狗以 s_last_ok_probe_ms 判"多久没探测成功"。
+           NEED_LOGIN 也是探测成功（门户可达），必须同步刷新，
+           否则持续需登录时每 3 分钟被误判为掉线、强行重连，
+           打断登录退避节奏。 */
+        s_last_ok_probe_ms = s_last_net_ok_ms;
+        if (s_net_was_down) {
+            s_net_was_down = false;
+            login_note_net_ok();
+        }
         if (login_backoff_active()) {
             /* 退避中：只显示状态，不再提交，等退避时间到 */
             set_state(ST_ERROR, "登录失败，退避中");

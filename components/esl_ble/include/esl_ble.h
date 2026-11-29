@@ -57,6 +57,13 @@ bool esl_ble_stack_up(void);
 /** 价签结束、空闲后释放蓝牙栈，把 ~60KB 内部 RAM 还给系统 */
 void esl_ble_release(void);
 
+/* ---- 刷新方式（实验）----
+ * 0（默认）：整屏刷新 01 01 —— 三色屏必然黑白闪一次，约 15 秒
+ * 1：局部刷新 01 00 —— 数据仍然整屏发（发半截会花屏），只换刷新位
+ * 不支持局部刷新的屏上可能不刷新或变花，SET esl_partial=0 重推一次即可恢复 */
+void esl_ble_set_refresh_partial(bool on);
+bool esl_ble_get_refresh_partial(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -37,6 +37,7 @@ static portal_captcha_cb_t s_captcha_cb = NULL;
 EXT_RAM_BSS_ATTR static uint8_t s_last_png[8192];   /* 最近一次验证码 PNG（测试用） */
 static size_t s_last_png_len = 0;
 static float s_last_conf[CAPTCHA_CHARS];   /* 最近一次识别的置信度 */
+static portMUX_TYPE s_captcha_snap_lock = portMUX_INITIALIZER_UNLOCKED;
 
 /* 提交前要求每一位的置信度都不低于这个值，否则换一张图重取。
    实测（300 张人工标注）：8 个错例的最低位置信度全部 < 0.87，
@@ -138,7 +139,13 @@ static void portal_save_wlan(void)
     if (nvs_open(PORTAL_NVS_NS, NVS_READWRITE, &h) != ESP_OK) {
         return;
     }
-    nvs_set_blob(h, PORTAL_NVS_KEY, &s_wlan, sizeof(s_wlan));
+    /* BUG-10：只 set 不 commit，掉电后参数可能没真正落盘 */
+    if (nvs_set_blob(h, PORTAL_NVS_KEY, &s_wlan, sizeof(s_wlan)) == ESP_OK) {
+        esp_err_t err = nvs_commit(h);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "门户参数提交失败: %s", esp_err_to_name(err));
+        }
+    }
     nvs_close(h);
 }
 
@@ -156,9 +163,14 @@ static void portal_load_wlan(void)
 {
     static bool loaded = false;
     if (loaded) return;
-    loaded = true;
     nvs_handle_t h;
-    if (nvs_open(PORTAL_NVS_NS, NVS_READONLY, &h) != ESP_OK) return;
+    /* BUG-26：不能在 nvs_open 之前就置 loaded。首次打开失败（NVS 未初始化）
+       会永久跳过加载，连编译期默认值都补不上；留到打开成功后再置位，下次还能重试 */
+    if (nvs_open(PORTAL_NVS_NS, NVS_READONLY, &h) != ESP_OK) {
+        portal_defaults();
+        return;
+    }
+    loaded = true;
     portal_wlan_t tmp;
     size_t len = sizeof(tmp);
     if (nvs_get_blob(h, PORTAL_NVS_KEY, &tmp, &len) == ESP_OK && len == sizeof(tmp)) {
@@ -262,12 +274,23 @@ static void store_cookie(const char *raw)
             if (prefix > 0 && s_cookie[prefix - 1] == ' ') {
                 prefix--;
             }
-            s_cookie[prefix] = '\0';
-            /* 追加新值 */
-            if (prefix > 0) {
-                strlcat(s_cookie, "; ", COOKIE_CAP);
+            /* BUG-09：只追加首个 ';' 之前的 name=value（共 n 字节）。
+               原来用 strlcat(s_cookie, raw, ...) 会把整条 Set-Cookie 连同
+               Path=/; HttpOnly 等属性一起写进 Cookie 头，污染会话 ID。
+               下面按 n 精确拷贝，和「没有同名 → 追加」分支保持一致。 */
+            size_t used = prefix;   /* 截断后的长度 */
+            size_t need = used + n + 1 + (used > 0 ? 2 : 0);  /* 2 = "; " */
+            if (need > COOKIE_CAP) {
+                ESP_LOGW(TAG, "Cookie 更新失败：缓冲区不足");
+                return;             /* 保留旧 cookie，别把它截坏 */
             }
-            strlcat(s_cookie, raw, COOKIE_CAP);
+            s_cookie[prefix] = '\0';
+            if (used > 0) {
+                s_cookie[used++] = ';';
+                s_cookie[used++] = ' ';
+            }
+            memcpy(s_cookie + used, raw, n);
+            s_cookie[used + n] = '\0';
             if (rest[0] != '\0') {
                 strlcat(s_cookie, "; ", COOKIE_CAP);
                 strlcat(s_cookie, rest, COOKIE_CAP);
@@ -369,6 +392,11 @@ static int http_request(const char *url, esp_http_client_method_t method,
 
     esp_http_client_handle_t cli = esp_http_client_init(&cfg);
     if (!cli) {
+        /* BUG-27：提前返回时也要把输出参数初始化，
+           否则调用方未初始化的栈缓冲会带出垃圾（越界读隐患） */
+        if (body && body_cap > 0) body[0] = '\0';
+        if (body_len) *body_len = 0;
+        if (location && location_cap > 0) location[0] = '\0';
         return -1;
     }
 
@@ -554,7 +582,12 @@ static bool trigger_portal_redirect(portal_wlan_t *out)
             return true;
         }
         if (st >= 200 && st < 300 && blen > 0) {
-            return false;          /* 真能上网，不是门户 */
+            /* generate_204 端点回 200 = 被门户劫持（门户把登录页原样返回），
+               不是"真能上网"。probe_multi_online() 也按 200 判劫持。
+               继续尝试从正文提取门户参数（有些 AC 把参数放在页面里而非 Location）。 */
+            ESP_LOGW(TAG, "触发跳转被门户以 HTTP 200 劫持，按门户处理");
+            take_portal_params(body, out);
+            continue;
         }
         ESP_LOGW(TAG, "触发跳转失败（%s -> %d）", urls[i], st);
     }
@@ -576,7 +609,20 @@ static portal_probe_t verify_online(portal_wlan_t *out)
     s_abort_when_full = false;
 
     if (st2 >= 200 && st2 < 300 && blen2 > 0) {
-        /* 真的是正常网页（不是门户页）就算在线 */
+        /* 200 + 空 Location 不一定是在线：门户可能直接把登录页原样
+           （HTTP 200，无 302）返回。必须检查正文是不是门户页，否则
+           会误判在线、永远不触发登录，表现为"没网但设备说已在线"。 */
+        bool portal_page = (strstr(body2, "wlanuserip") != NULL ||
+                            strstr(body2, "portalLogin") != NULL ||
+                            strstr(body2, "index.wlan") != NULL ||
+                            strstr(body2, "wlanacip") != NULL);
+        if (portal_page) {
+            ESP_LOGW(TAG, "二次探测返回门户登录页（HTTP 200），判定需要认证");
+            if (out) {
+                *out = s_wlan;
+            }
+            return PORTAL_NEED_LOGIN;
+        }
         if (strstr(loc2, "nmc") != NULL || loc2[0] == '\0') {
             return PORTAL_ONLINE;
         }
@@ -890,7 +936,11 @@ portal_probe_t portal_probe(portal_wlan_t *out)
         if (r == -2) {
             /* 探测站点全都拿不到响应。注意：这通常是 DNS 挂了，
                而门户登录全程走 IP，根本不需要 DNS ——
-               所以先用门户 IP 直接问一次，别直接放弃。 */
+               所以先用门户 IP 直接问一次，别直接放弃。
+               关键：这里必须置 DNS 失败标记。原来只在下面 bing 探测那段置位，
+               但 r==-2 会提前 return，永远走不到 —— 结果 DNS 轮换退避
+               （30/60/120/300s）在最需要它的场景下一次都不执行。 */
+            s_dns_failed = true;
             ESP_LOGW(TAG, "探测站点全部无响应（多半是 DNS），改用门户 IP 直连判断");
             return probe_portal_by_ip(out);
         }
@@ -1182,15 +1232,20 @@ static bool fetch_captcha(char *code_id, size_t id_cap,
         return false;
     }
 
-    /* 4) 本地识别 */
+    /* 4) 本地识别。写局部数组再快照进全局：全局 s_last_conf 会被
+       usbcli 的 CAPIMG 命令并发读，直接当输出参数会互相覆盖。 */
     char code[CAPTCHA_CHARS + 1] = {0};
-    if (captcha_recognize_ex(rgb, code, s_last_conf) != 0) {
+    float conf[CAPTCHA_CHARS];
+    if (captcha_recognize_ex(rgb, code, conf) != 0) {
         ESP_LOGW(TAG, "识别失败");
         return false;
     }
+    portENTER_CRITICAL(&s_captcha_snap_lock);
+    memcpy(s_last_conf, conf, sizeof(conf));
+    portEXIT_CRITICAL(&s_captcha_snap_lock);
     strlcpy(out_code, code, out_cap);
     ESP_LOGI(TAG, "验证码: %s（置信度 %.2f %.2f %.2f %.2f）", code,
-             s_last_conf[0], s_last_conf[1], s_last_conf[2], s_last_conf[3]);
+             conf[0], conf[1], conf[2], conf[3]);
 
 
     /* 交给界面：带屏时可以画出来，并且允许人放弃这张重取 */
@@ -1424,8 +1479,12 @@ static portal_login_t submit_login_ex(const char *user, const char *user_pwd_enc
         }
         return PORTAL_LOGIN_NETERR;
     }
-    /* 没有明显报错，当成成功 */
-    return PORTAL_LOGIN_OK;
+    /* 没有明确成功标记时不能猜成功：门户拒绝时可能原样返回登录页
+       （含"中国联通校园宽带业务"标题，但无"成功/失败"字样），
+       旧逻辑直接返回 OK 会让主流程打上"今日已成功"却实际没网。
+       返回 NETERR 让主流程继续探测确认/重试（与 portal_force_login 严格判定对齐）。 */
+    ESP_LOGW(TAG, "登录结果无明确成功标记，按未成功处理（%u 字节）", (unsigned) len);
+    return PORTAL_LOGIN_NETERR;
 }
 
 
@@ -1621,8 +1680,18 @@ static portal_login_t portal_login_inner(const char *user, const char *password,
     }
 
     char enc[PWD_ENC_MAX_LEN + 1];
-    if (portal_encrypt_password(password, enc, sizeof(enc)) != 0) {
-        ESP_LOGE(TAG, "密码加密失败");
+    int enc_err = portal_encrypt_password(password, enc, sizeof(enc));
+    if (enc_err != 0) {
+        /* BUG-28：区分「密码过长」与一般加密失败，
+           否则 54~64 字节密码永远只能看到误导性的「登录失败」 */
+        if (enc_err == -2) {
+            ESP_LOGE(TAG, "密码过长：明文最多 53 字节（RSA-512 上限）");
+            if (msg && msg_len) {
+                strlcpy(msg, "密码过长（最多 53 字节），请缩短后重试", msg_len);
+            }
+        } else {
+            ESP_LOGE(TAG, "密码加密失败（%d）", enc_err);
+        }
         return PORTAL_LOGIN_FAILED;
     }
 
@@ -1735,18 +1804,22 @@ int portal_captcha_test(char *code, size_t cap, float *conf)
         return -3;
     }
     if (conf != NULL) {
+        portENTER_CRITICAL(&s_captcha_snap_lock);
         for (int i = 0; i < CAPTCHA_CHARS; i++) {
             conf[i] = s_last_conf[i];
         }
+        portEXIT_CRITICAL(&s_captcha_snap_lock);
     }
     return 0;
 }
 /* 测试用：把最近一次下载的验证码 PNG 交出去 */
 const uint8_t *portal_last_captcha_png(size_t *len)
 {
+    portENTER_CRITICAL(&s_captcha_snap_lock);
     if (len) {
         *len = s_last_png_len;
     }
+    portEXIT_CRITICAL(&s_captcha_snap_lock);
     return s_last_png;
 }
 

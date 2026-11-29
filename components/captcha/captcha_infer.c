@@ -24,6 +24,8 @@
 #include "captcha_loader.h"
 
 #include <stddef.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 
 /* 静态缓冲：总计约 42KB，放 BSS 即可 */
 EXT_RAM_BSS_ATTR static float s_in[CM_IN_H * CM_IN_W];          /* 25*62  = 1550  */
@@ -38,38 +40,65 @@ EXT_RAM_BSS_ATTR static float s_a3[CM_FC];                      /* 64           
  * @param w    布局 [o][c][ky][kx]，尺寸 Cout x Cin x 3 x 3
  * @param out  布局 [o][y][x]，尺寸 Cout x Ho x Wo，Ho=Hin/2, Wo=Win/2
  */
-/* 把 int16 权重 × scale 预先转成 float，缓存在 PSRAM（每层只做一次） */
-/* 权重预缩放缓存（一次只缓存一层，层间会重建） */
 static const char *TAG = "captcha";
-/* FC 权重（368KB）缓存到 PSRAM，避免每次推理都从 flash 顺序读 */
-static int16_t *s_w3_psram = NULL;
 
-static float *s_wcache = NULL;
-static int s_wcache_n = -1;
+/* BUG-13: s_in/s_f1/s_f2/s_a3 是全局静态工作缓冲，主任务登录流程和
+   usbcli 的 CAPTCHA 命令会并发识别，必须串行化，否则中间结果互相覆盖。
+   用静态 mutex：首次并发调用时不会因动态创建失败而退化成无锁。 */
+static SemaphoreHandle_t s_rec_lock = NULL;
+static StaticSemaphore_t s_rec_lock_buf;
+static portMUX_TYPE s_rec_init_mux = portMUX_INITIALIZER_UNLOCKED;
 
-static float *scale_weights(const int16_t *w16, int n, float ws, int *cached_n)
+static SemaphoreHandle_t rec_lock_get(void)
 {
-    if (*cached_n == n) {
-        return s_wcache;                    /* 之前算过同样长度，直接复用 */
+    portENTER_CRITICAL(&s_rec_init_mux);
+    if (s_rec_lock == NULL) {
+        s_rec_lock = xSemaphoreCreateMutexStatic(&s_rec_lock_buf);
     }
-    if (s_wcache != NULL) {
-        free(s_wcache);
-        s_wcache = NULL;
+    portEXIT_CRITICAL(&s_rec_init_mux);
+    return s_rec_lock;
+}
+
+/* 每层权重各自一份缓存：原来只有一份、且层2前手动 s_wcache_n=-1，
+   导致每次识别都 free+malloc 一个 18KB 内部大块，加剧堆碎片。
+   现在两层各缓存一次，长期持有，不再 churn。
+   BUG-41: key 不能再只看元素个数 n —— 模型热更后来源/scale 变了必须重算。 */
+typedef struct {
+    float         *buf;
+    int            n;
+    const int16_t *src;     /* 权重来源（模型副本地址），热更后变化 */
+    float          ws;      /* 该张量的缩放系数 */
+} wcache_t;
+static wcache_t s_wcache1 = { NULL, -1, NULL, 0.0f };
+static wcache_t s_wcache2 = { NULL, -1, NULL, 0.0f };
+
+static float *scale_weights(const int16_t *w16, int n, float ws, wcache_t *cache)
+{
+    if (cache->buf != NULL && cache->n == n &&
+        cache->src == w16 && cache->ws == ws) {
+        return cache->buf;                  /* 同一份模型、同样长度，直接复用 */
     }
-    /* 权重是内层循环最热的数组，必须放内部 RAM（PSRAM 逐次访问慢一倍以上） */
+    if (cache->buf != NULL) {
+        free(cache->buf);
+        cache->buf = NULL;
+    }
+    /* 权重是内层循环最热的数组，优先内部 RAM；不够再退回 PSRAM */
     float *buf = heap_caps_malloc((size_t) n * sizeof(float), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (buf == NULL) {
         buf = heap_caps_malloc((size_t) n * sizeof(float), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     }
     if (buf == NULL) {
-        *cached_n = -1;                     /* 标记：无法预缩放，走老路 */
+        cache->n = -1;                      /* 标记：无法预缩放，本次识别直接报错 */
+        cache->src = NULL;
         return NULL;
     }
     for (int i = 0; i < n; i++) {
         buf[i] = (float) w16[i] * ws;
     }
-    s_wcache = buf;
-    *cached_n = n;
+    cache->buf = buf;
+    cache->n = n;
+    cache->src = w16;
+    cache->ws = ws;
     return buf;
 }
 
@@ -123,18 +152,11 @@ static void conv_pool(const float *in, int Hin, int Win, int Cin,
     }
 }
 
-int captcha_recognize_ex(const uint8_t *rgb, char out[CAPTCHA_CHARS + 1],
-                  float conf[CAPTCHA_CHARS])
+/* 在 s_rec_lock 保护下做真正的推理（静态工作缓冲只在这里使用） */
+static int recognize_locked(const uint8_t *rgb, char out[CAPTCHA_CHARS + 1],
+                            float conf[CAPTCHA_CHARS])
 {
-    if (rgb == NULL || out == NULL) {
-        return -1;
-    }
     int64_t t0 = esp_timer_get_time();
-    /* 模型放在 storage 分区里，第一次用的时候映射进来 */
-    if (!captcha_model_ready() && captcha_model_load() != ESP_OK) {
-        return -2;
-    }
-
     /* ---------- 预处理：红色富余（白底为 0，红字为 1） ---------- */
     for (int y = 0; y < CM_IN_H; y++) {
         for (int x = 0; x < CM_IN_W; x++) {
@@ -153,10 +175,18 @@ int captcha_recognize_ex(const uint8_t *rgb, char out[CAPTCHA_CHARS + 1],
 
     int64_t t_pre = esp_timer_get_time();
     /* ---------- 两层卷积 ---------- */
-    /* 每层权重先乘上 scale 转成 float（只做一次，之后走缓存） */
+    /* 每层权重先乘上 scale 转成 float（只做一次，之后走缓存）。
+       BUG-11: 分配失败必须报错返回，不能静默跳过整层还照样 return 0 ——
+       否则用上一次/全 0 的中间结果算出一位"看着很像"的假验证码。
+       每层开始前清空输出，保证报错路径不留上一帧残留。 */
+    memset(s_f1, 0, sizeof(s_f1));
     int n1 = CM_C1 * 1 * 9;
-    float *w1f = scale_weights(CM_W1, n1, CM_W1_S, &s_wcache_n);
-    if (w1f != NULL) {
+    float *w1f = scale_weights(CM_W1, n1, CM_W1_S, &s_wcache1);
+    if (w1f == NULL) {
+        ESP_LOGE(TAG, "conv1 权重预缩放失败，放弃本次识别");
+        return -3;
+    }
+    {
         float b1f[CM_C1];
         for (int i = 0; i < CM_C1; i++) {
             b1f[i] = (float) CM_B1[i] * CM_B1_S;
@@ -165,27 +195,36 @@ int captcha_recognize_ex(const uint8_t *rgb, char out[CAPTCHA_CHARS + 1],
                   s_f1, CM_PH1, CM_PW1);
     }
 
+    memset(s_f2, 0, sizeof(s_f2));
     int n2 = CM_C2 * CM_C1 * 9;
-    /* 注意：缓存只能存一层，这里重新算 */
-    s_wcache_n = -1;
-    float *w2f = scale_weights(CM_W2, n2, CM_W2_S, &s_wcache_n);
-    if (w2f != NULL) {
+    float *w2f = scale_weights(CM_W2, n2, CM_W2_S, &s_wcache2);
+    if (w2f == NULL) {
+        ESP_LOGE(TAG, "conv2 权重预缩放失败，放弃本次识别");
+        return -4;
+    }
+    {
         float *b2f = heap_caps_malloc(sizeof(float) * CM_C2, MALLOC_CAP_8BIT);
         if (b2f == NULL) {
             b2f = malloc(sizeof(float) * CM_C2);
         }
-        if (b2f != NULL) {
-            for (int i = 0; i < CM_C2; i++) {
-                b2f[i] = (float) CM_B2[i] * CM_B2_S;
-            }
-            conv_pool(s_f1, CM_PH1, CM_PW1, CM_C1, w2f, b2f, CM_C2,
-                      s_f2, CM_PH2, CM_PW2);
-            free(b2f);
+        if (b2f == NULL) {
+            ESP_LOGE(TAG, "conv2 偏置分配失败，放弃本次识别");
+            return -5;
         }
+        for (int i = 0; i < CM_C2; i++) {
+            b2f[i] = (float) CM_B2[i] * CM_B2_S;
+        }
+        conv_pool(s_f1, CM_PH1, CM_PW1, CM_C1, w2f, b2f, CM_C2,
+                  s_f2, CM_PH2, CM_PW2);
+        free(b2f);
     }
 
     int64_t t_conv = esp_timer_get_time();
-    /* ---------- 全连接 + ReLU ---------- */
+    /* ---------- 全连接 + ReLU ----------
+       BUG-40: CM_W3 在 captcha_model_load() 时已随整模型拷进 PSRAM，
+       这里每帧只读内存，不再从 flash 读 368KB；
+       原来的 s_w3_psram 声明后从未使用，是死变量，已删除。 */
+    memset(s_a3, 0, sizeof(s_a3));
     for (int f = 0; f < CM_FC; f++) {
         s_a3[f] = (float) CM_B3[f] * CM_B3_S;
     }
@@ -243,6 +282,28 @@ int captcha_recognize_ex(const uint8_t *rgb, char out[CAPTCHA_CHARS + 1],
              (long long) ((t_all - t_fc) / 1000));
 
     return 0;
+}
+
+int captcha_recognize_ex(const uint8_t *rgb, char out[CAPTCHA_CHARS + 1],
+                  float conf[CAPTCHA_CHARS])
+{
+    if (rgb == NULL || out == NULL) {
+        return -1;
+    }
+    /* 模型放在 storage 分区里，第一次用的时候加载 */
+    if (!captcha_model_ready() && captcha_model_load() != ESP_OK) {
+        return -2;
+    }
+
+    SemaphoreHandle_t lock = rec_lock_get();
+    if (lock) {
+        xSemaphoreTake(lock, portMAX_DELAY);
+    }
+    int rc = recognize_locked(rgb, out, conf);
+    if (lock) {
+        xSemaphoreGive(lock);
+    }
+    return rc;
 }
 
 int captcha_recognize(const uint8_t *rgb, char out[CAPTCHA_CHARS + 1])

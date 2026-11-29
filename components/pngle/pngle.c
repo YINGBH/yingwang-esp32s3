@@ -884,6 +884,7 @@ static int pngle_feed_internal(pngle_t *pngle, const uint8_t *buf, size_t len)
 
 int pngle_feed(pngle_t *pngle, const void *buf, size_t len)
 {
+	if (!pngle || !buf) return -1;   /* 其它 getter/setter 都有判空，这里漏了 */
 	size_t pos = 0;
 	pngle_state_t last_state = pngle->state;
 

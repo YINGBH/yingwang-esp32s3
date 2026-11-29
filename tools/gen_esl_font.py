@@ -14,6 +14,7 @@
 import io
 import os
 import re
+from functools import lru_cache
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -125,6 +126,26 @@ def common_chars():
     return "".join(sorted(chars))
 
 
+# GB2312 一级+二级全部汉字（6763 字，tools/gb2312_chars.txt）
+# 目的：任何常用汉字（用户自定义签名、地名、诗词、生僻姓）都能在价签显示，
+#       不再因为动态内容里的新字没收录而显示成空白。
+def gb2312_chars():
+    path = os.path.join(ROOT, "tools", "gb2312_chars.txt")
+    if not os.path.exists(path):
+        print("（没找到 tools/gb2312_chars.txt，跳过 GB2312 全集字表）")
+        return ""
+    chars = set()
+    for line in io.open(path, encoding="utf-8"):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        for ch in line:
+            if "\u4e00" <= ch <= "\u9fff":
+                chars.add(ch)
+    print(f"GB2312 全集字表 {len(chars)} 字")
+    return "".join(sorted(chars))
+
+
 # 一言（Hitokoto）语料里的汉字：签名 / 励志短句要能完整显示
 # 语料来源 tools/hitokoto_chars.txt（由 tools/fetch_hitokoto.py 生成）
 def hitokoto_chars():
@@ -144,8 +165,18 @@ def hitokoto_chars():
     return "".join(sorted(chars))
 
 
-# 最终字表 = 手写表 + 源码自动扫描（保证画什么就有什么）
-CJK_ALL = "".join(dict.fromkeys(CJK + SMALL_BASE + common_chars() + hitokoto_chars() + scanned_cjk()))
+# 常用中文标点：一言/自定义文字里的「，。！？」要能在价签显示，
+# 否则保留标点后渲染成豆腐块/问号。思源黑体都有这些字形。
+PUNCTUATION = (
+    "，。！？；：、《》（）「」『』"   # 全角中文标点
+    "…—～·"                          # 省略号/破折号/浪纹/间隔号
+    "\u201c\u201d\u2018\u2019"        # 弯引号 “ ” ‘ ’
+)
+
+
+# 最终字表 = 手写表 + GB2312 全集 + 常用字 + 一言语料 + 源码自动扫描 + 中文标点
+# （保证画什么就有什么；GB2312 全集兜底，动态内容不再缺字）
+CJK_ALL = "".join(dict.fromkeys(CJK + SMALL_BASE + gb2312_chars() + common_chars() + hitokoto_chars() + scanned_cjk() + PUNCTUATION))
 
 
 def holiday_names():
@@ -168,13 +199,19 @@ def uniq(s):
     return out
 
 
+@lru_cache(maxsize=32)
+def _font(path, size):
+    """缓存字体对象：扩到 6763 字后要渲染上万次，每次重新加载 8MB 字体会非常慢。"""
+    return ImageFont.truetype(path, size)
+
+
 def render_symbol_centered(ch, w, h, size):
     """符号字（花朵等）按包围盒居中放进 w*h，否则会被裁成一条线。
        实测 ✿/❀ 直接画在 16x16 里，上半截会被切掉，只剩中间横条。"""
     big = 64
     img = Image.new("L", (big, big), 255)
     d = ImageDraw.Draw(img)
-    f = ImageFont.truetype(SYMBOL_FONT, size)
+    f = _font(SYMBOL_FONT, size)
     d.text((big // 3, big // 4), ch, font=f, fill=0)
     bb = img.point(lambda v: 255 - v).getbbox()
     out = Image.new("L", (w, h), 255)
@@ -205,7 +242,7 @@ def render(ch, w, h, size, dy=0):
     canvas = Image.new("L", (BIG, BIG), 255)
     d = ImageDraw.Draw(canvas)
     fnt = ASCII_FONT if ord(ch) < 0x7f else FONT
-    f = ImageFont.truetype(fnt, size)
+    f = _font(fnt, size)
     d.text((BIG // 4, BIG // 4), ch, font=f, fill=0)
 
     bb = canvas.point(lambda v: 255 - v).getbbox()   # 找墨迹范围

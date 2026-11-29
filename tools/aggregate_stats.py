@@ -70,19 +70,53 @@ def load_json(path, default):
         return default
 
 
+def load_reports():
+    """读 reports.json，结构异常（缺键/类型错）时退化成空列表，别抛 traceback（BUG-84）"""
+    data = load_json(REPORTS, {})
+    if not isinstance(data, dict):
+        data = {}
+    reps = data.get("reports")
+    if not isinstance(reps, list):
+        reps = []
+    data["reports"] = [r for r in reps if isinstance(r, dict)]
+    return data
+
+
+def atomic_write_json(path, data):
+    """先写临时文件再原子替换，避免写一半崩溃损坏 reports.json（BUG-85）"""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def score_of_entry(r):
+    """单条上报里的 score，非法值返回 0（BUG-84）"""
+    try:
+        return int(r.get("score", 0))
+    except (TypeError, ValueError):
+        return 0
+
+
 def build():
-    reports = load_json(REPORTS, {"reports": []})
+    data = load_reports()
+    reports = data["reports"]
     buckets = [0] * 99
-    for r in reports["reports"]:
-        s = int(r.get("score", 0))
+    scores = []
+    for r in reports:
+        s = score_of_entry(r)
         if 1 <= s <= 99:
             buckets[s - 1] += 1
+            scores.append(s)
     latest = {
-        "users": len(reports["reports"]),
+        "users": len(scores),
         "updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "buckets": buckets,
         # 给排行/调试用，固件不读
-        "scores_sorted": sorted(int(r.get("score", 0)) for r in reports["reports"]),
+        "scores_sorted": sorted(scores),
     }
     os.makedirs(STATS_DIR, exist_ok=True)
     with open(LATEST, "w", encoding="utf-8", newline="\n") as f:
@@ -108,7 +142,7 @@ def main():
             return 2
         ok, fail, streak, days = parsed
         score = score_of(ok, fail, streak, days)
-        data = load_json(REPORTS, {"reports": []})
+        data = load_reports()
         # 同一个 issue 重新编辑：先删旧记录
         data["reports"] = [r for r in data["reports"] if r.get("issue") != a.issue]
         data["reports"].append({
@@ -118,9 +152,7 @@ def main():
             "score": score,
         })
         os.makedirs(STATS_DIR, exist_ok=True)
-        with open(REPORTS, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-            f.write("\n")
+        atomic_write_json(REPORTS, data)
         print(f"上报已记录：分数 {score}")
 
     if a.build or a.add:

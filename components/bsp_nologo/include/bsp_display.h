@@ -92,6 +92,8 @@ void bsp_deco_set_grid(bool on);
 
 /** 按当前设置画装饰层 */
 void bsp_deco_draw(void);
+/** 整屏重画后调用：让角标文字下次重画一遍（否则会被当成"已经画过"而跳过） */
+void bsp_deco_invalidate(void);
 
 /** 初始化 SPI + ST7789 + 背光 PWM。失败会打日志并返回错误码 */
 esp_err_t bsp_display_init(void);
@@ -117,8 +119,10 @@ uint16_t bsp_display_height(void);
 
 /** 全屏填充 */
 void bsp_display_clear(uint16_t color);
-/** 把帧缓冲刷到屏幕（所有绘制完成后调用一次） */
+/** 把变过的行刷到屏幕（所有绘制完成后调用一次；没变过就不推数据） */
 void bsp_display_flush(void);
+/** 强制下一次 flush 整屏重推（换方向、直接改过帧缓冲时用） */
+void bsp_display_invalidate(void);
 
 /** 填充矩形（自动裁到屏幕范围内） */
 void bsp_display_fill_rect(int x, int y, int w, int h, uint16_t color);

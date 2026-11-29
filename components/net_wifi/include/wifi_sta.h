@@ -32,6 +32,15 @@ void wifi_sta_dump_dns(void);
 
 /** 重新应用 DNS 服务器 */
 void wifi_sta_reapply_dns(void);
+
+/**
+ * 拿到 IP 后是否需要重设 DNS（取走即清零）。
+ *
+ * 为什么不让事件回调直接设：那段跑在 sys_evt 任务里，
+ * esp_netif_set_dns_info 每次都是一次跨任务 IPC，会把事件任务的栈吃光。
+ * 主循环里判一下这个标志再调 wifi_sta_reapply_dns() 就行。
+ */
+bool wifi_sta_take_dns_dirty(void);
 /** 换下一个候选 DNS（路由器→阿里→腾讯→114→百度） */
 void wifi_sta_dns_rotate(void);
 /** 当前正在用的 DNS 名称 */
@@ -57,8 +66,21 @@ const char *wifi_sta_ssid(void);
 /** 已连接时返回本机 IP 字符串，否则返回空串。 */
 const char *wifi_sta_ip(void);
 
-/** 目标热点在不在附近（dBm，不在返回 -127） */
+/**
+ * 目标热点在不在附近，返回信号强度（dBm）。
+ *
+ * 扫描会抢占射频：STA 正在关联时扫一把，会把握手打断（表现为 reason=203）。
+ * 所以下面三个值有专门语义，调用方**不能**把 -126/-125 也当成"不在附近"：
+ */
+#define WIFI_RSSI_ABSENT   (-127)  /**< 扫到了，但确实没有这个 SSID */
+#define WIFI_RSSI_UNKNOWN  (-126)  /**< 扫描没成功，结论未知 */
+#define WIFI_RSSI_BUSY     (-125)  /**< 正在关联，这次不扫 */
 int8_t wifi_sta_target_rssi(const char *ssid);
+
+/** 最近一次断连的 reason 码（0 = 一直连着，-1 = 还没断过）。
+ *  reason=201 才代表 NO_AP_FOUND（真的不在附近）；
+ *  203/204/15/8 都是"AP 在附近但没连上"。 */
+int wifi_sta_last_reason(void);
 
 #ifdef __cplusplus
 }

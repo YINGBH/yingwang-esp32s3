@@ -37,6 +37,9 @@ static const uint8_t RSA_N[64] = {
 static const uint8_t RSA_E[3] = { 0x01, 0x00, 0x01 };   /* 65537 */
 
 #define RSA_LEN 64
+/* BUG-28：明文超过 RSA-512 PKCS#1 v1.5 上限（64-11=53 字节）时无法加密，
+   用专用错误码返回，方便调用方给出「密码过长」提示而不是笼统的「登录失败」。 */
+#define PWD_ENC_ERR_TOO_LONG (-2)
 
 int portal_encrypt_password(const char *plain, char *out, size_t out_size)
 {
@@ -44,8 +47,11 @@ int portal_encrypt_password(const char *plain, char *out, size_t out_size)
         return -1;
     }
     size_t plen = strlen(plain);
-    if (plen == 0 || plen > RSA_LEN - 11) {
-        return -2;
+    if (plen == 0) {
+        return -1;
+    }
+    if (plen > RSA_LEN - 11) {
+        return PWD_ENC_ERR_TOO_LONG;
     }
     if (out_size < PWD_ENC_MAX_LEN + 1) {
         return -3;

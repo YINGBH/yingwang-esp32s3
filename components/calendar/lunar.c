@@ -3,8 +3,8 @@
 #include <stdio.h>
 #include <string.h>
 
-/* 1900~2100 年农历压缩表：低 4 位是闰月（0 表示无闰月），
-   其余位从高到低表示各月大小（1=30 天，0=29 天） */
+/* 2000~2050 年农历压缩表（实际只有 51 个年份，不是 1900~2100）：
+   低 4 位是闰月（0 表示无闰月），其余位从高到低表示各月大小（1=30 天，0=29 天） */
 static const uint32_t kLunarInfo[] = {
     0x0c960, 0x0d954, 0x0d4a0, 0x0da50, 0x07552, 0x056a0, 0x0abb7, 0x025d0, 0x092d0, 0x0cab5,
     0x0a950, 0x0b4a0, 0x0baa4, 0x0ad50, 0x055d9, 0x04ba0, 0x0a5b0, 0x15176, 0x052b0, 0x0a930,
@@ -45,7 +45,7 @@ static int year_days(int y)
     return sum + leap_days(y);
 }
 
-/* 公历 → "距离 1900-01-31 多少天" */
+/* 公历 → "距离 BASE_YEAR-01-01 多少天"（再减去春节偏移） */
 static int days_from_base(int y, int m, int d)
 {
     static const int mdays[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
@@ -72,6 +72,10 @@ void lunar_from_solar(int y, int m, int d, lunar_date_t *out)
     }
     memset(out, 0, sizeof(*out));
     if (y < BASE_YEAR || y > BASE_YEAR + LUNAR_YEARS - 1) {
+        return;
+    }
+    /* 不校验 m 会让 days_from_base() 里 mdays[mm-1] 越界（m>=14），d 同理（BUG-76） */
+    if (m < 1 || m > 12 || d < 1 || d > 31) {
         return;
     }
 
@@ -175,7 +179,10 @@ static int term_day(int year, int idx)
         return -1;
     }
     int y = year % 100;
-    float v = (float) y * 0.2422f + kTermC[idx] - (float) (y / 4);
+    /* 寿星公式：小寒/大寒/立春/雨水（idx 0~3）的闰年修正用 (y-1)/4，
+       其余节气用 y/4。全部用 y/4 会让 2024/2028 等闰年的这四个节气早一天。 */
+    int leap = (idx < 4) ? ((y - 1) / 4) : (y / 4);
+    float v = (float) y * 0.2422f + kTermC[idx] - (float) leap;
     return (int) v;
 }
 
@@ -194,12 +201,30 @@ const char *solar_term_of(int y, int m, int d)
     return NULL;
 }
 
+/* 本月实际天数：跨月节气倒计时不能固定按 30 天算（BUG-79） */
+static int solar_days_in_month(int y, int m)
+{
+    static const int mdays[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (m < 1 || m > 12) {
+        return 30;
+    }
+    int dm = mdays[m - 1];
+    if (m == 2 && ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0)) {
+        dm++;
+    }
+    return dm;
+}
+
 const char *solar_term_next(int y, int m, int d, int *days_ahead)
 {
     if (days_ahead) {
         *days_ahead = -1;
     }
+    if (m < 1 || m > 12) {
+        return NULL;
+    }
     /* 简化：只在本月和下月里找，够日历页用 */
+    int days_this_month = solar_days_in_month(y, m);
     for (int offset_m = 0; offset_m <= 1; offset_m++) {
         int mm = m + offset_m;
         int yy = y;
@@ -213,7 +238,7 @@ const char *solar_term_next(int y, int m, int d, int *days_ahead)
             if (day < 0) {
                 continue;
             }
-            int ahead = (offset_m == 0) ? (day - d) : (day + 30 - d);
+            int ahead = (offset_m == 0) ? (day - d) : (day + days_this_month - d);
             if (ahead >= 0) {
                 if (days_ahead) {
                     *days_ahead = ahead;

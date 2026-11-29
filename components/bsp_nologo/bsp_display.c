@@ -6,6 +6,7 @@
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_panel_vendor.h"
@@ -168,28 +169,88 @@ static inline void swap16_buf(uint16_t *p, size_t n)
 }
 
 static SemaphoreHandle_t s_flush_done;
+/* BUG-63: 单一二进制信号量分不清是哪一次传输完成（旧唤醒会被误当成当前带完成）。
+   每次传输分配一个序号，回调记下已完成的序号，等待时按序号核对。 */
+static volatile uint32_t s_flush_seq = 0;
+static volatile uint32_t s_flush_done_seq = 0;
+static uint32_t s_last_draw_seq = 0;
 volatile uint32_t g_flush_ok, g_flush_timeout;
 
-/* 一次颜色传输完成回调：唤醒等待者 */
+/* ---- 脏行跟踪 ----
+ * 原来 flush 每次都把 240 行整屏推一遍（15 个 16 行带）。时钟页 150ms 一刷、
+ * 有背景图时每秒还要整屏重画，SPI 上就是每秒几十毫秒的连续扫描 ——
+ * 肉眼看到的就是"闪"。改成只推变过的那几行：时钟页通常只有底下 6 个带。
+ * 只按行跟踪、列不细分：一行的传输开销和半行差不多，省下的复杂度不值当。 */
+static int s_dirty_y0, s_dirty_y1;      /* [y0, y1) 待刷范围，y0==y1 表示干净 */
+
+static void mark_dirty(int y, int h)
+{
+    if (h <= 0) return;
+    int y0 = (y < 0) ? 0 : y;
+    int y1 = y + h;
+    if (y1 > BOARD_LCD_HEIGHT) y1 = BOARD_LCD_HEIGHT;
+    if (y0 >= y1) return;
+    if (s_dirty_y0 == s_dirty_y1) {
+        s_dirty_y0 = y0;
+        s_dirty_y1 = y1;
+        return;
+    }
+    if (y0 < s_dirty_y0) s_dirty_y0 = y0;
+    if (y1 > s_dirty_y1) s_dirty_y1 = y1;
+}
+
+/* 有东西绕过绘制接口直接改了帧缓冲，或者改过屏幕方向：强制整屏重推 */
+void bsp_display_invalidate(void)
+{
+    s_dirty_y0 = 0;
+    s_dirty_y1 = BOARD_LCD_HEIGHT;
+}
+
+/* 一次颜色传输完成回调：记下完成的序号，并唤醒等待者 */
 static bool on_color_trans_done(esp_lcd_panel_io_handle_t io, esp_lcd_panel_io_event_data_t *edata,
                                 void *ctx)
 {
+    s_flush_done_seq = s_flush_seq;
     BaseType_t woken = pdFALSE;
     if (s_flush_done) xSemaphoreGiveFromISR(s_flush_done, &woken);
     return woken == pdTRUE;
 }
 
-/* 绘制并等待真正发完 —— 复用静态缓冲时必须这么做，否则 DMA 读到新数据会花屏 */
-static void draw_sync(int x1, int y1, int x2, int y2, const void *data)
+/* 等到指定序号的传输真正完成；旧信号的唤醒不算，继续等。
+   返回 false = 超时（DMA 可能仍在读 band 缓冲）。 */
+static bool flush_wait(uint32_t seq, int timeout_ms)
 {
-    if (s_flush_done) xSemaphoreTake(s_flush_done, 0);
+    if (s_flush_done == NULL) return true;
+    if (s_flush_done_seq == seq) return true;
+    int64_t t0 = esp_timer_get_time();
+    for (;;) {
+        int remain = timeout_ms - (int) ((esp_timer_get_time() - t0) / 1000);
+        if (remain <= 0) return false;
+        if (xSemaphoreTake(s_flush_done, pdMS_TO_TICKS(remain)) != pdTRUE) {
+            return s_flush_done_seq == seq;
+        }
+        if (s_flush_done_seq == seq) return true;
+    }
+}
+
+/* 绘制并等待真正发完 —— 复用静态缓冲时必须这么做，否则 DMA 读到新数据会花屏。
+   返回 false = 超时（DMA 可能仍在读 band 缓冲），调用方必须保留脏区重试。 */
+static bool draw_sync(int x1, int y1, int x2, int y2, const void *data)
+{
+    uint32_t seq = ++s_flush_seq;
+    if (s_flush_done) xSemaphoreTake(s_flush_done, 0);   /* 清掉残留的旧信号 */
+    s_flush_done_seq = 0;
+    s_last_draw_seq = seq;
     esp_lcd_panel_draw_bitmap(s_panel, x1, y1, x2, y2, data);
     if (s_flush_done) {
-        if (xSemaphoreTake(s_flush_done, pdMS_TO_TICKS(300)) == pdTRUE)
+        if (flush_wait(seq, 300)) {
             g_flush_ok++;
-        else
-            g_flush_timeout++;
+            return true;
+        }
+        g_flush_timeout++;
+        return false;
     }
+    return true;
 }
 
 static void display_lock(void)
@@ -292,6 +353,8 @@ void bsp_display_set_rotation(int deg)
     /* 允许通过 SET rotgap=x,y 现场微调（存扩展设置） */
     esp_lcd_panel_set_gap(s_panel, gap_x + s_gap_adj_x, gap_y + s_gap_adj_y);
     s_rotation = deg;
+    /* 换方向后整屏内容位置都变了，必须整屏重推一次 */
+    bsp_display_invalidate();
     if (s_lock) {
         xSemaphoreGiveRecursive(s_lock);
     }
@@ -319,6 +382,10 @@ esp_err_t bsp_display_init(void)
 
     if (s_lock == NULL) {
         s_lock = xSemaphoreCreateRecursiveMutex();
+        if (s_lock == NULL) {
+            ESP_LOGE(TAG, "显示递归锁创建失败");
+            return ESP_ERR_NO_MEM;
+        }
     }
 
     spi_bus_config_t bus = {
@@ -331,6 +398,10 @@ esp_err_t bsp_display_init(void)
     };
     if (s_flush_done == NULL) {
         s_flush_done = xSemaphoreCreateBinary();
+        if (s_flush_done == NULL) {
+            ESP_LOGE(TAG, "flush 信号量创建失败");
+            return ESP_ERR_NO_MEM;
+        }
     }
 
     esp_err_t err = spi_bus_initialize(BOARD_LCD_SPI_HOST, &bus, SPI_DMA_CH_AUTO);
@@ -355,10 +426,10 @@ esp_err_t bsp_display_init(void)
                                    &io_config, &io);
     if (err == ESP_OK) {
         esp_lcd_panel_io_callbacks_t cbs = { .on_color_trans_done = on_color_trans_done };
-        esp_lcd_panel_io_register_event_callbacks(io, &cbs, NULL);
+        err = esp_lcd_panel_io_register_event_callbacks(io, &cbs, NULL);
     }
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "panel io 创建失败: %s", esp_err_to_name(err));
+        ESP_LOGE(TAG, "panel io 创建/注册回调失败: %s", esp_err_to_name(err));
         return err;
     }
 
@@ -373,13 +444,18 @@ esp_err_t bsp_display_init(void)
         return err;
     }
 
-    esp_lcd_panel_reset(s_panel);
-    esp_lcd_panel_init(s_panel);
+    /* BUG-65: 面板初始化每步都检查返回值，任一步失败就别把 s_ready 置真 */
+    err = esp_lcd_panel_reset(s_panel);
+    if (err == ESP_OK) err = esp_lcd_panel_init(s_panel);
     /* ST7789 的 240x240 屏普遍要开反色，否则白底变黑底 */
-    esp_lcd_panel_invert_color(s_panel, true);
-    esp_lcd_panel_swap_xy(s_panel, false);
-    esp_lcd_panel_mirror(s_panel, false, false);
-    esp_lcd_panel_disp_on_off(s_panel, true);
+    if (err == ESP_OK) err = esp_lcd_panel_invert_color(s_panel, true);
+    if (err == ESP_OK) err = esp_lcd_panel_swap_xy(s_panel, false);
+    if (err == ESP_OK) err = esp_lcd_panel_mirror(s_panel, false, false);
+    if (err == ESP_OK) err = esp_lcd_panel_disp_on_off(s_panel, true);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "ST7789 初始化失败: %s", esp_err_to_name(err));
+        return err;
+    }
 
     s_fb = heap_caps_malloc(BOARD_LCD_WIDTH * BOARD_LCD_HEIGHT * sizeof(uint16_t),
                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -389,10 +465,10 @@ esp_err_t bsp_display_init(void)
     }
     if (s_fb == NULL) {
         ESP_LOGE(TAG, "帧缓冲分配失败，屏幕无法显示");
-    } else {
-        memset(s_fb, 0, BOARD_LCD_WIDTH * BOARD_LCD_HEIGHT * sizeof(uint16_t));
-        ESP_LOGI(TAG, "帧缓冲 %d KB", (int) (BOARD_LCD_WIDTH * BOARD_LCD_HEIGHT * 2 / 1024));
+        return ESP_ERR_NO_MEM;
     }
+    memset(s_fb, 0, BOARD_LCD_WIDTH * BOARD_LCD_HEIGHT * sizeof(uint16_t));
+    ESP_LOGI(TAG, "帧缓冲 %d KB", (int) (BOARD_LCD_WIDTH * BOARD_LCD_HEIGHT * 2 / 1024));
 
     backlight_init();
     bsp_display_backlight(80);
@@ -416,17 +492,31 @@ static void clamp_rect(int *x, int *y, int *w, int *h)
     if (*w <= 0 || *h <= 0) { *w = 0; *h = 0; }
 }
 
-/* 把帧缓冲分带刷到屏幕：每带 16 行，边拷贝边交换字节 */
+/* 把变过的行刷到屏幕：每带 16 行，边拷贝边交换字节。
+   没有脏行就直接返回 —— 页面静止时（时钟不跳动的那一秒）完全不占 SPI。 */
 void bsp_display_flush(void)
 {
     if (!s_ready || s_fb == NULL) return;
     display_lock();
 
+    if (s_dirty_y0 >= s_dirty_y1) {
+        display_unlock();
+        return;
+    }
+
     enum { BAND = 16 };
     static uint16_t band[BAND][BOARD_LCD_WIDTH];
 
-    for (int y = 0; y < BOARD_LCD_HEIGHT; y += BAND) {
+    /* 对齐到带边界：起始带向下取整、结束带向上取整 */
+    int y_start = s_dirty_y0 & ~(BAND - 1);
+    int y_end = (s_dirty_y1 + BAND - 1) & ~(BAND - 1);
+    if (y_end > BOARD_LCD_HEIGHT) y_end = BOARD_LCD_HEIGHT;
+
+
+    bool any_timeout = false;
+    for (int y = y_start; y < y_end; y += BAND) {
         int rows = (BOARD_LCD_HEIGHT - y > BAND) ? BAND : (BOARD_LCD_HEIGHT - y);
+        if (y + rows > y_end) rows = y_end - y;
         for (int r = 0; r < rows; r++) {
             const uint16_t *src = s_fb + (size_t) (y + r) * BOARD_LCD_WIDTH;
             uint16_t *dst = band[r];
@@ -435,7 +525,20 @@ void bsp_display_flush(void)
                 dst[c] = (uint16_t) ((v >> 8) | (v << 8));
             }
         }
-        draw_sync(0, y, BOARD_LCD_WIDTH, y + rows, band[0]);
+        if (!draw_sync(0, y, BOARD_LCD_WIDTH, y + rows, band[0])) {
+            any_timeout = true;
+            /* DMA 可能还在读 band[0]，等这一带真正完成再覆盖下一带
+               （不能只等一个二进制信号，旧唤醒不算） */
+            flush_wait(s_last_draw_seq, 500);
+        }
+    }
+    if (any_timeout) {
+        /* 有带没刷上去：保留脏区，下一轮 flush 重刷（避免旧画面残留）。
+           但不能原地死循环，交给调用方的下一次刷新。 */
+        s_dirty_y0 = y_start;
+        s_dirty_y1 = y_end;
+    } else {
+        s_dirty_y0 = s_dirty_y1 = 0;
     }
     display_unlock();
 }
@@ -451,6 +554,7 @@ void bsp_display_fill_rect(int x, int y, int w, int h, uint16_t color)
         uint16_t *p = s_fb + (size_t) (y + r) * BOARD_LCD_WIDTH + x;
         for (int c = 0; c < w; c++) p[c] = color;
     }
+    mark_dirty(y, h);
     display_unlock();
 }
 
@@ -459,29 +563,64 @@ void bsp_display_clear(uint16_t color)
     bsp_display_fill_rect(0, 0, BOARD_LCD_WIDTH, BOARD_LCD_HEIGHT, color);
 }
 
+/* 只在实际改变了像素时才标脏，而且**按行**标。
+   装饰层（边框/图标）每帧都会重画一遍，但它横跨整个屏幕 ——
+   如果每帧都无条件标脏，脏区永远是整屏，局部刷新就白做了。
+
+   按行判断这个细节很关键：圆角边框的左边线是一整条 2x204 的矩形
+   （x=2, y=18~222），时钟页每秒只擦了下半屏，却会让"整块有变化"
+   成立 —— 于是整条 18~222 都被标脏，一次刷 14 个带，
+   表现出来还是闪。改成逐行判断后只剩被真正覆盖的那几十行。 */
+static void fill_rect_soft(int x, int y, int w, int h, uint16_t color)
+{
+    if (!s_ready || s_fb == NULL) return;
+    display_lock();
+    clamp_rect(&x, &y, &w, &h);
+    if (w == 0 || h == 0) { display_unlock(); return; }
+
+    for (int r = 0; r < h; r++) {
+        uint16_t *p = s_fb + (size_t) (y + r) * BOARD_LCD_WIDTH + x;
+        bool row_changed = false;
+        for (int c = 0; c < w; c++) {
+            if (p[c] != color) {
+                row_changed = true;
+                p[c] = color;
+            }
+        }
+        if (row_changed) mark_dirty(y + r, 1);
+    }
+    display_unlock();
+}
+
 void bsp_display_rect(int x, int y, int w, int h, uint16_t color)
 {
-    bsp_display_fill_rect(x, y, w, 1, color);
-    bsp_display_fill_rect(x, y + h - 1, w, 1, color);
-    bsp_display_fill_rect(x, y, 1, h, color);
-    bsp_display_fill_rect(x + w - 1, y, 1, h, color);
+    fill_rect_soft(x, y, w, 1, color);
+    fill_rect_soft(x, y + h - 1, w, 1, color);
+    fill_rect_soft(x, y, 1, h, color);
+    fill_rect_soft(x + w - 1, y, 1, h, color);
 }
 
 /* --------------------------------------------------------------- 文本渲染 */
 
+/* BUG-60: 续字节必须是 10xxxxxx，否则截断的 UTF-8 会吞掉后面的字符。
+   读 p[1..3] 即使碰到结尾 '\0' 也仍在串内，不会越界。 */
 static int utf8_decode(const char *s, uint32_t *cp)
 {
     const unsigned char *p = (const unsigned char *) s;
     if (p[0] < 0x80) { *cp = p[0]; return 1; }
-    if ((p[0] & 0xE0) == 0xC0 && p[1]) {
+    if ((p[0] & 0xE0) == 0xC0) {
+        if ((p[1] & 0xC0) != 0x80) { *cp = '?'; return 1; }
         *cp = ((p[0] & 0x1F) << 6) | (p[1] & 0x3F);
         return 2;
     }
-    if ((p[0] & 0xF0) == 0xE0 && p[1] && p[2]) {
+    if ((p[0] & 0xF0) == 0xE0) {
+        if ((p[1] & 0xC0) != 0x80 || (p[2] & 0xC0) != 0x80) { *cp = '?'; return 1; }
         *cp = ((p[0] & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F);
         return 3;
     }
-    if ((p[0] & 0xF8) == 0xF0 && p[1] && p[2] && p[3]) {
+    if ((p[0] & 0xF8) == 0xF0) {
+        if ((p[1] & 0xC0) != 0x80 || (p[2] & 0xC0) != 0x80 ||
+            (p[3] & 0xC0) != 0x80) { *cp = '?'; return 1; }
         *cp = ((p[0] & 0x07) << 18) | ((p[1] & 0x3F) << 12) |
               ((p[2] & 0x3F) << 6) | (p[3] & 0x3F);
         return 4;
@@ -490,16 +629,51 @@ static int utf8_decode(const char *s, uint32_t *cp)
     return 1;
 }
 
+/* BUG-62: 原来每查一个字都要把 1085 个字逐个 utf8_decode，文本宽度和
+   绘制还各扫一遍。这里首次使用时解码一次、按码点排序，之后二分查找。 */
+typedef struct {
+    uint32_t cp;
+    uint16_t idx;
+} cjk_entry_t;
+static cjk_entry_t s_cjk_index[FONT_CJK_COUNT];
+static int s_cjk_index_n = 0;
+static bool s_cjk_index_ready = false;
+
+static void cjk_index_build(void)
+{
+    if (s_cjk_index_ready) return;
+    /* 复用显示递归锁串行化首次构建：既能防止重复构建，又不会在临界区里
+       做几十万次比较。qsort 在新版 newlib 里可能分配临时缓冲，这里用插入排序。 */
+    display_lock();
+    if (!s_cjk_index_ready) {
+        const char *p = font_cjk_chars;
+        int idx = 0;
+        while (*p && idx < FONT_CJK_COUNT) {
+            uint32_t cp;
+            p += utf8_decode(p, &cp);
+            cjk_entry_t e = { cp, (uint16_t) idx };
+            int j = idx;
+            while (j > 0 && s_cjk_index[j - 1].cp > e.cp) {
+                s_cjk_index[j] = s_cjk_index[j - 1];
+                j--;
+            }
+            s_cjk_index[j] = e;
+            idx++;
+        }
+        s_cjk_index_n = idx;
+        s_cjk_index_ready = true;
+    }
+    display_unlock();
+}
+
 static int cjk_index(uint32_t cp)
 {
-    const char *p = font_cjk_chars;
-    int idx = 0;
-    while (*p) {
-        uint32_t cur;
-        int n = utf8_decode(p, &cur);
-        if (cur == cp) return idx;
-        p += n;
-        idx++;
+    cjk_index_build();
+    int lo = 0, hi = s_cjk_index_n - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        if (s_cjk_index[mid].cp == cp) return s_cjk_index[mid].idx;
+        if (s_cjk_index[mid].cp < cp) lo = mid + 1; else hi = mid - 1;
     }
     return -1;
 }
@@ -530,7 +704,14 @@ int bsp_display_text_width(const char *utf8, uint8_t scale)
         uint32_t cp;
         p += utf8_decode(p, &cp);
         int w, h;
-        if (glyph_for(cp, &w, &h)) total += w * scale;
+        if (glyph_for(cp, &w, &h)) {
+            total += w * scale;
+        } else {
+            /* BUG-61: 绘制时字库外的字会退回 '?'，宽度必须按同一个字算，
+               否则居中/右对齐会偏移、右侧字形被裁掉 */
+            if (glyph_for('?', &w, &h)) total += w * scale;
+            else total += FONT_ASCII_W * scale;
+        }
     }
     return total;
 }
@@ -566,22 +747,28 @@ int bsp_display_text(int x, int y, const char *utf8, uint16_t fg, int bg, uint8_
         for (int gr = 0; gr < gh; gr++) {
             uint16_t row = (uint16_t) (bits[gr] << (16 - gw));
             int py0 = y + gr * scale;
-            for (int gc = 0; gc < gw; gc++) {
-                bool on = (row << gc) & 0x8000;
-                if (!on && !fill_bg) {
-                    continue;                   /* 透明底：背景像素保持原样 */
-                }
-                uint16_t c = on ? fg : back;
-                int px0 = x + gc * scale;
-                for (int sy = 0; sy < scale; sy++) {
-                    int py = py0 + sy;
-                    if (py < 0 || py >= BOARD_LCD_HEIGHT) continue;
-                    uint16_t *line = s_fb + (size_t) py * BOARD_LCD_WIDTH;
+            for (int sy = 0; sy < scale; sy++) {
+                int py = py0 + sy;
+                if (py < 0 || py >= BOARD_LCD_HEIGHT) continue;
+                uint16_t *line = s_fb + (size_t) py * BOARD_LCD_WIDTH;
+                bool changed = false;
+                for (int gc = 0; gc < gw; gc++) {
+                    bool on = (row << gc) & 0x8000;
+                    if (!on && !fill_bg) {
+                        continue;                   /* 透明底：背景像素保持原样 */
+                    }
+                    uint16_t c = on ? fg : back;
+                    int px0 = x + gc * scale;
                     for (int sx = 0; sx < scale; sx++) {
                         int px = px0 + sx;
-                        if (px >= 0 && px < BOARD_LCD_WIDTH) line[px] = c;
+                        if (px >= 0 && px < BOARD_LCD_WIDTH && line[px] != c) {
+                            line[px] = c;
+                            changed = true;
+                        }
                     }
                 }
+                /* BUG-66: 只标真正改动过的行，透明底文字不再整行标脏 */
+                if (changed) mark_dirty(py, 1);
             }
         }
         x += gw * scale;
@@ -623,6 +810,7 @@ void bsp_display_image(int x, int y, int w, int h, const uint8_t *rgb888,
             }
         }
     }
+    mark_dirty(y, h * scale);
     display_unlock();
 }
 
@@ -641,12 +829,18 @@ void bsp_display_blit(int x, int y, int w, int h, const uint16_t *pixels)
             if (px >= 0 && px < BOARD_LCD_WIDTH) dst[px] = src[c];
         }
     }
+    mark_dirty(y, h);
     display_unlock();
 }
-/* 调试用：把帧缓冲交出去（240x240 RGB565，小端） */
+/* 调试用：把帧缓冲交出去（240x240 RGB565，小端）。
+   BUG-64: 未初始化/无缓冲时返回 NULL；拿锁等当前 flush 完成再交，避免截到撕裂帧。 */
 const uint16_t *bsp_display_framebuffer(void)
 {
-    return s_fb;
+    if (!s_ready || s_fb == NULL) return NULL;
+    display_lock();
+    const uint16_t *fb = s_fb;
+    display_unlock();
+    return fb;
 }
 
 /* ================================================================ 装饰层 */
@@ -657,6 +851,11 @@ static struct {
     char    tag[16];
 } s_deco = { BSP_DECO_BORDER_NONE, BSP_DECO_ICON_NONE, "" };
 
+/* 上一次画到屏幕上的角标文字（换页/改配置后清空，强制重画） */
+static char s_deco_tag_drawn[16];
+/* BUG-67: config_store 里已留 deco_grid 字段，但 bsp_deco_set_grid 只有声明没有实现 */
+static bool s_deco_grid = false;
+
 void bsp_deco_set(uint8_t border, uint8_t icon, const char *tag)
 {
     s_deco.border = (border > BSP_DECO_BORDER_DOUBLE) ? BSP_DECO_BORDER_NONE : border;
@@ -665,6 +864,14 @@ void bsp_deco_set(uint8_t border, uint8_t icon, const char *tag)
     if (tag) {
         strlcpy(s_deco.tag, tag, sizeof(s_deco.tag));
     }
+}
+
+void bsp_deco_set_grid(bool on)
+{
+    if (s_deco_grid == on) return;
+    s_deco_grid = on;
+    s_deco_tag_drawn[0] = '\0';   /* 网格变了，装饰层整屏重画一遍 */
+    bsp_display_invalidate();
 }
 
 /* 角标小图标：16x16 像素图（1 = 画） */
@@ -703,7 +910,7 @@ static void draw_icon16(int x, int y, int which, uint16_t color)
         uint16_t row = bm[r];
         for (int c = 0; c < 16; c++) {
             if (row & (0x8000 >> c)) {
-                bsp_display_fill_rect(x + c, y + r, 1, 1, color);
+                fill_rect_soft(x + c, y + r, 1, 1, color);
             }
         }
     }
@@ -712,6 +919,18 @@ static void draw_icon16(int x, int y, int which, uint16_t color)
 void bsp_deco_draw(void)
 {
     const int W = 240, H = 240;
+
+    /* 淡网格背景（在内容之前画；用 bg/panel 各半混出很淡的线） */
+    if (s_deco_grid) {
+        uint16_t grid_c = (uint16_t) (((TH_BG & 0xF7DE) >> 1) +
+                                      ((TH_PANEL & 0xF7DE) >> 1));
+        for (int gx = 16; gx < W; gx += 16) {
+            fill_rect_soft(gx, 0, 1, H, grid_c);
+        }
+        for (int gy = 16; gy < H; gy += 16) {
+            fill_rect_soft(0, gy, W, 1, grid_c);
+        }
+    }
 
     /* 边框 */
     if (s_deco.border == BSP_DECO_BORDER_THIN) {
@@ -722,10 +941,10 @@ void bsp_deco_draw(void)
     } else if (s_deco.border == BSP_DECO_BORDER_ROUND) {
         /* 圆角：四条直边 + 四个 1/4 圆弧（半径 16，用整数近似圆） */
         const int r = 16, m = 2;
-        bsp_display_fill_rect(m + r, m, W - 2 * (m + r), 2, TH_ACCENT);
-        bsp_display_fill_rect(m + r, H - m - 2, W - 2 * (m + r), 2, TH_ACCENT);
-        bsp_display_fill_rect(m, m + r, 2, H - 2 * (m + r), TH_ACCENT);
-        bsp_display_fill_rect(W - m - 2, m + r, 2, H - 2 * (m + r), TH_ACCENT);
+        fill_rect_soft(m + r, m, W - 2 * (m + r), 2, TH_ACCENT);
+        fill_rect_soft(m + r, H - m - 2, W - 2 * (m + r), 2, TH_ACCENT);
+        fill_rect_soft(m, m + r, 2, H - 2 * (m + r), TH_ACCENT);
+        fill_rect_soft(W - m - 2, m + r, 2, H - 2 * (m + r), TH_ACCENT);
         for (int i = 0; i <= r; i++) {
             /* j = r - sqrt(r² - i²)，用整数牛顿法算整数平方根 */
             int v = r * r - i * i;
@@ -737,10 +956,10 @@ void bsp_deco_draw(void)
             if (j < 0) {
                 j = 0;
             }
-            bsp_display_fill_rect(m + i, m + j, 1, 2, TH_ACCENT);
-            bsp_display_fill_rect(W - m - i - 1, m + j, 1, 2, TH_ACCENT);
-            bsp_display_fill_rect(m + i, H - m - j - 2, 1, 2, TH_ACCENT);
-            bsp_display_fill_rect(W - m - i - 1, H - m - j - 2, 1, 2, TH_ACCENT);
+            fill_rect_soft(m + i, m + j, 1, 2, TH_ACCENT);
+            fill_rect_soft(W - m - i - 1, m + j, 1, 2, TH_ACCENT);
+            fill_rect_soft(m + i, H - m - j - 2, 1, 2, TH_ACCENT);
+            fill_rect_soft(W - m - i - 1, H - m - j - 2, 1, 2, TH_ACCENT);
         }
     }
 
@@ -749,9 +968,18 @@ void bsp_deco_draw(void)
         draw_icon16(W - 24, 30, s_deco.icon, TH_ACCENT);
     }
 
-    /* 角标文字：放标题栏右侧（放底部会压住提示行） */
-    if (s_deco.tag[0]) {
+    /* 角标文字：放标题栏右侧（放底部会压住提示行）。
+       文字没法逐像素比（字形自带透明底），所以按内容做签名：
+       同一串不重复画。换页整屏重画后由调用方 bsp_deco_invalidate() 重置。 */
+    if (s_deco.tag[0] && strcmp(s_deco.tag, s_deco_tag_drawn) != 0) {
         int tw = bsp_display_text_width(s_deco.tag, 1);
         bsp_display_text(W - 6 - tw, 4, s_deco.tag, TH_ACCENT, -1, 1);
+        strlcpy(s_deco_tag_drawn, s_deco.tag, sizeof(s_deco_tag_drawn));
     }
+}
+
+/* 页面整屏重画后调用：角标文字需要重新画一遍 */
+void bsp_deco_invalidate(void)
+{
+    s_deco_tag_drawn[0] = '\0';
 }

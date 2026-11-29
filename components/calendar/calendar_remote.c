@@ -13,7 +13,8 @@
  *   否则 12 月拉了 2027，翻年 1 月又把 2026 拉回来，来回打架。
  *
  * 格式：[magic u32][count u16][pool_len u16]
- *       + count*{date u32, flags u8, name_off u8} + 名字池（去重）
+ *       + count*{date u32, flags u8, name_off u16} + 名字池（去重）
+ *       （池上限 512，偏移必须 16 位，8 位会被截断指错名字）
  */
 #include "calendar_remote.h"
 
@@ -47,7 +48,7 @@ static const char *TAG = "cal_remote";
 typedef struct {
     uint32_t date;
     uint8_t  flags;
-    uint8_t  name_off;
+    uint16_t name_off;     /* CAL_POOL_MAX=512，8 位放不下（BUG-19） */
 } __attribute__((packed)) cal_entry_t;
 
 typedef struct {
@@ -64,6 +65,7 @@ static int      s_to_year = 0;
 static bool     s_valid = false;
 static char     s_url[160] = "";
 static const char *s_pool = NULL;     /* 指向 s_blob 里的名字池 */
+static int      s_pool_len = 0;       /* 名字池长度，用于校验 name_off（BUG-77） */
 static uint32_t s_last_ts = 0;        /* 最近一次任何年份的成功时间 */
 
 /* ------------------------------------------------------------------ 工具 */
@@ -93,6 +95,7 @@ static void parse_blob(void)
     s_count = 0;
     s_from_year = s_to_year = 0;
     s_pool = NULL;
+    s_pool_len = 0;
 
     if (s_blob_len < 8) return;
     if (rd32(s_blob) != CAL_MAGIC) return;
@@ -105,6 +108,7 @@ static void parse_blob(void)
     if (need > s_blob_len) return;
 
     s_count = count;
+    s_pool_len = pool_len;
     s_pool = (const char *) (s_blob + 8 + (size_t) count * sizeof(cal_entry_t));
     s_from_year = (int) (rd32(s_blob + 8) / 10000);
     s_to_year = (int) (rd32(s_blob + 8 + (size_t) (count - 1) * sizeof(cal_entry_t)) / 10000);
@@ -122,7 +126,12 @@ static int flatten(work_t *out, int max)
             (const cal_entry_t *) (s_blob + 8 + (size_t) i * sizeof(cal_entry_t));
         out[n].date = e->date;
         out[n].flags = e->flags;
-        strlcpy(out[n].name, s_pool + e->name_off, CAL_NAME_LEN);
+        /* NVS 可能被写坏：偏移越界时按空名字处理，别越界读（BUG-77） */
+        if (e->name_off < s_pool_len) {
+            strlcpy(out[n].name, s_pool + e->name_off, CAL_NAME_LEN);
+        } else {
+            out[n].name[0] = '\0';
+        }
         n++;
     }
     return n;
@@ -205,6 +214,10 @@ const char *cal_remote_lookup(uint32_t date, uint8_t *flags)
         const cal_entry_t *e =
             (const cal_entry_t *) (s_blob + 8 + (size_t) mid * sizeof(cal_entry_t));
         if (e->date == date) {
+            /* 脏数据里 name_off 可能超出名字池，越界读会得到异常长串（BUG-77） */
+            if (e->name_off >= s_pool_len) {
+                return NULL;
+            }
             if (flags) *flags = e->flags;
             return s_pool + e->name_off;
         }
@@ -322,10 +335,12 @@ esp_err_t cal_remote_fetch(int year, bool force)
 {
     if (s_url[0] == '\0') return ESP_ERR_INVALID_STATE;
 
-    /* 同样要开 TLS，内存紧的时候先不拉，别和蓝牙抢 */
-    size_t free_int = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
-    if (free_int < 60000) {
-        ESP_LOGW(TAG, "内存紧张（%uK），这次先不更新日历", (unsigned) (free_int / 1024));
+    /* 同样要开 TLS，内存紧的时候先不拉，别和蓝牙抢。
+       用最大连续块而非总空闲：真机见过空闲 66K 但最大块 31K，握手直接失败。 */
+    size_t block_int = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+    if (block_int < 35000) {
+        ESP_LOGW(TAG, "内存碎片（最大连续块 %uK），这次先不更新日历",
+                 (unsigned) (block_int / 1024));
         return ESP_ERR_NO_MEM;
     }
 
@@ -339,14 +354,24 @@ esp_err_t cal_remote_fetch(int year, bool force)
         }
     }
 
+    /* 逐个替换模板里所有的 {year}：只替换第一个时，后面的占位符会被原样
+       发给服务器、甚至把 URL 截断（BUG-78）。 */
     char url[192];
-    strlcpy(url, s_url, sizeof(url));
-    char *pos = strstr(url, "{year}");
-    if (pos != NULL) {
-        char tail[80];
-        strlcpy(tail, pos + 6, sizeof(tail));
-        snprintf(pos, sizeof(url) - (size_t) (pos - url), "%d%s", year, tail);
+    size_t u = 0;
+    const char *src = s_url;
+    while (*src && u + 1 < sizeof(url)) {
+        if (strncmp(src, "{year}", 6) == 0) {
+            int wr = snprintf(url + u, sizeof(url) - u, "%d", year);
+            if (wr < 0 || (size_t) wr >= sizeof(url) - u) {
+                break;                  /* 放不下，保持已生成的字串 */
+            }
+            u += (size_t) wr;
+            src += 6;
+        } else {
+            url[u++] = *src++;
+        }
     }
+    url[u] = '\0';
 
     ESP_LOGI(TAG, "拉取 %s", url);
 
@@ -452,7 +477,7 @@ esp_err_t cal_remote_fetch(int year, bool force)
 
         es[i].date = work[i].date;
         es[i].flags = work[i].flags;
-        es[i].name_off = (uint8_t) off;
+        es[i].name_off = (uint16_t) off;
     }
 
     free(work);

@@ -20,6 +20,7 @@
 #include "esl_ble.h"
 
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -31,6 +32,7 @@
 #include "esp_rom_crc.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "nvs.h"
 #include "tracker_scan.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -73,8 +75,12 @@ static volatile char s_status[64] = "待机";
 static uint8_t s_own_addr_type;
 static uint16_t s_conn = BLE_HS_CONN_HANDLE_NONE;
 static int s_stack_holds = 0;   /* >0 = 别的功能占着蓝牙栈（扫描页） */
+static portMUX_TYPE s_ble_lock = portMUX_INITIALIZER_UNLOCKED;   /* 保护 s_stack_holds/s_retry_left 等 RMW 操作 */
 static bool    s_trk_mode = false;      /* true = 正在做标签扫描（广播喂给 tracker_scan） */
 static int64_t s_trk_start_us = 0;
+/* BUG-18: 每轮 discovery 一个序号，用回调 arg 传回去。
+   取消旧扫描后它的迟到 DISC_COMPLETE/DISC 必须丢弃，否则会被当成新扫描的结果。 */
+static uint32_t s_disc_seq = 1;
 static uint16_t s_img_chr = 0;
 static uint16_t s_ctl_chr = 0;
 static uint16_t s_bat_chr = 0;
@@ -109,6 +115,19 @@ static bool s_last_img_valid = false;
 static bool s_partial = false;
 static int  s_pmin = 0;
 static int  s_pend = 0;
+
+/* 刷新方式（只影响最后那个 01 01 / 01 00 控制字，不影响发多少数据）：
+ *   0 = 整屏刷新（默认，01 01）—— 三色屏会黑白闪一次，约 15 秒
+ *   1 = 局部刷新（01 00）—— 实验开关。仍然整屏发数据（发半截会花屏，实测过），
+ *       只把刷新方式换成局部，看这块屏认不认。串口 SET esl_partial=1 切换。
+ * 不支持局部刷新的屏上，这一位可能表现为不刷新或整屏变花；
+ * 变花的话再 SET esl_partial=0 推一次（整屏刷新）就能恢复。 */
+static bool s_refresh_partial = false;
+
+/* 上次成功推给价签的是哪个固件版本（NVS 只读一次，用来判断要不要强制重推） */
+static char s_ver_saved[32] = { 0 };
+static bool s_ver_saved_loaded = false;
+
 static int64_t s_img_built_ms = 0;
 static bool    s_img_authed = false;   /* 缓存画面里的认证状态 */
 static bool    s_img_built_info = true;
@@ -125,6 +144,9 @@ static esp_timer_handle_t s_retry_tmo = NULL;
 /* 扫描超时后立刻重扫用的定时器（不能在 NimBLE 回调里直接重开扫） */
 static esp_timer_handle_t s_scan_tmo = NULL;
 static int s_retry_left = 0;
+/* 重试后等 DISCONNECT 的轮询上限（每次 2 秒，超限按断链事件丢失强制落地） */
+#define RETRY_WAIT_MAX 5
+static int s_retry_wait = 0;
 /* 主动断链（推图完成）标记，免得 DISCONNECT 把 DONE 改成 ERROR */
 static bool s_finishing = false;
 
@@ -279,9 +301,11 @@ static uint16_t next_cp(const char **p)
         cp = s[0];
         *p += 1;
     } else if ((s[0] & 0xE0) == 0xC0) {
+        if (s[1] == 0) { *p += 1; return '?'; }   /* 截断的 2 字节序列 */
         cp = (uint16_t) (((s[0] & 0x1F) << 6) | (s[1] & 0x3F));
         *p += 2;
     } else if ((s[0] & 0xF0) == 0xE0) {
+        if (s[1] == 0 || s[2] == 0) { *p += 1; return '?'; }  /* 截断的 3 字节序列 */
         cp = (uint16_t) (((s[0] & 0x0F) << 12) | ((s[1] & 0x3F) << 6) | (s[2] & 0x3F));
         *p += 3;
     } else {
@@ -807,16 +831,34 @@ void esl_ble_draw_test_pattern(void)
 
 static uint8_t s_layout = 0;          /* 0 标准（日历+天气） 1 大字时间 */
 static uint8_t s_opts = 0x0F;         /* 默认全开 */
-static char    s_custom[48] = "";     /* 自定义一行字 */
+static char    s_custom[96] = "";     /* 自定义一行字（支持最长一言 21+ 字） */
+static portMUX_TYPE s_ui_lock = portMUX_INITIALIZER_UNLOCKED;  /* set_ui 写 / draw_info 读互斥 */
 
 void esl_ble_set_ui(uint8_t layout, uint8_t opts, const char *text)
 {
+    portENTER_CRITICAL(&s_ui_lock);
     s_layout = (layout > 1) ? 0 : layout;
     s_opts = opts;
     s_custom[0] = '\0';
     if (text) {
-        snprintf(s_custom, sizeof(s_custom), "%s", text);
+        /* 按 UTF-8 字符边界拷贝：snprintf 按字节截断会把末尾汉字切成半截，
+           next_cp/text12_w 读到残字节会越过 \0 取到栈上垃圾、显示乱码。 */
+        size_t k = 0;
+        const char *p = text;
+        while (*p && k < sizeof(s_custom) - 4) {
+            const char *before = p;
+            next_cp(&p);                       /* 前进一个完整码点（非法序列按 1 字节） */
+            size_t n = (size_t) (p - before);
+            if (k + n >= sizeof(s_custom)) break;
+            memcpy(s_custom + k, before, n);
+            k += n;
+        }
+        s_custom[k] = '\0';
     }
+    portEXIT_CRITICAL(&s_ui_lock);
+    /* 文字/布局变了：作废预渲染缓存，否则 push_common 可能把画着旧句子的
+       缓存画面直接推上去（内容比较只在内存里，不知道配置已变）。 */
+    s_img_built_ms = 0;
     ESP_LOGI(TAG, "墨水屏界面：布局 %d，开关 0x%02X，自定义「%s」", s_layout, s_opts, s_custom);
 }
 
@@ -867,7 +909,13 @@ static void draw_info(void)
 {
     buf_clear();
 
-
+    /* 自定义文字用局部快照：set_ui 可能在后台任务里改 s_custom，
+       先原子拷出来再画，避免画出"半旧半新"的字。 */
+    char custom[96];
+    portENTER_CRITICAL(&s_ui_lock);
+    memcpy(custom, s_custom, sizeof(custom));
+    portEXIT_CRITICAL(&s_ui_lock);
+    custom[sizeof(custom) - 1] = '\0';
     time_weather_t tw;
     memset(&tw, 0, sizeof(tw));
     time_weather_get(&tw);
@@ -965,9 +1013,32 @@ static void draw_info(void)
     /* 大字时间布局：时间顶替日历区 */
     if (s_layout == 1) {
         draw_big_date(40);
-        if (s_custom[0]) {
-            int cw = text12_w(s_custom);
-            text12(s_custom, (ESL_W - cw) / 2, 88, INK_BLACK);
+        if (custom[0]) {
+            /* 超宽时按 UTF-8 字符边界截到屏内，避免画到面板外。
+               12px 汉字、8px ASCII，留 8px 边距。 */
+            int cw = text12_w(custom);
+            if (cw > ESL_W - 8) {
+                const char *q = custom;
+                int used = 0;
+                char clipped[96];   /* 局部：draw_info 可能被多任务调用，static 会重入踩踏 */
+                size_t k = 0;
+                while (*q && k < sizeof(clipped) - 4) {
+                    const char *before = q;
+                    uint16_t cp = next_cp(&q);
+                    int step = (cp < 0x80) ? 8 : 12;
+                    if (used + step > ESL_W - 8) {
+                        break;
+                    }
+                    used += step;
+                    size_t n = (size_t)(q - before);
+                    memcpy(clipped + k, before, n);
+                    k += n;
+                }
+                clipped[k] = '\0';
+                text12(clipped, (ESL_W - used) / 2, 88, INK_BLACK);
+            } else {
+                text12(custom, (ESL_W - cw) / 2, 88, INK_BLACK);
+            }
         }
         if (s_opts & ESL_OPT_WEATHER) {
             if ((s_opts & ESL_OPT_WEATHER) && tw.weather_valid) {
@@ -1188,6 +1259,7 @@ static void draw_test_card(void)
 /* ================================================================ 发送 */
 
 static void compute_partial(void);
+static void remember_pushed_version(void);
 static void send_next(void);
 
 static int on_write(uint16_t conn, const struct ble_gatt_error *e,
@@ -1212,9 +1284,8 @@ static void issue(uint16_t chr, const uint8_t *data, uint16_t len)
 /* 统一失败收尾：停超时、停扫描、断链、清进度，保证状态一定能落地 */
 static void fail_cleanup(const char *msg)
 {
-    if (s_tmo) {
-        esp_timer_stop(s_tmo);
-    }
+    /* BUG-08: 不能再无条件停总超时 —— 重试路径还要靠它兜底。
+       只有真正落地（不再重试）时才停。 */
     if (s_trk_mode) {
         s_trk_mode = false;
         tracker_scan_finish((uint32_t) ((esp_timer_get_time() - s_trk_start_us) / 1000));
@@ -1229,14 +1300,25 @@ static void fail_cleanup(const char *msg)
     }
     s_phase = 0;
     s_off = 0;
+    s_retry_wait = 0;
 
     /* 价签的 BLE 偶尔会漏答（MTU 交换或者第一次图片写 30 秒没回）。
        这种失败整轮重试通常能成功，别一次就把整次推送判死 */
-    if (msg && s_retry_left > 0 && s_stack_holds == 0 &&
-        s_state != ESL_DONE && ble_hs_synced()) {
+    portENTER_CRITICAL(&s_ble_lock);
+    bool can_retry = (msg && s_retry_left > 0 && s_stack_holds == 0 &&
+        s_state != ESL_DONE && ble_hs_synced());
+    if (can_retry) {
         s_retry_left--;
+    }
+    portEXIT_CRITICAL(&s_ble_lock);
+    if (can_retry) {
         ESP_LOGW(TAG, "%s，3 秒后整轮重试（还剩 %d 次）", msg, s_retry_left);
         set_status(ESL_CONNECTING, "重试中");
+        /* 给这一轮重试重新计时，否则断链事件丢失后没有任何兜底 */
+        if (s_tmo) {
+            esp_timer_stop(s_tmo);
+            esp_timer_start_once(s_tmo, 40LL * 1000 * 1000);
+        }
         if (s_retry_tmo) {
             esp_timer_stop(s_retry_tmo);
             esp_timer_start_once(s_retry_tmo, 3LL * 1000 * 1000);
@@ -1244,24 +1326,46 @@ static void fail_cleanup(const char *msg)
         return;
     }
 
+    /* 真正落地：停掉总超时和可能挂着的重试定时器 */
+    if (s_tmo) {
+        esp_timer_stop(s_tmo);
+    }
+    if (s_retry_tmo) {
+        esp_timer_stop(s_retry_tmo);
+    }
     if (msg && s_state != ESL_DONE) {
         set_status(ESL_ERROR, msg);
     }
 }
 
-/* 5 秒后重新扫描整轮重来 */
+/* 3 秒（等待断链时 2 秒）后重新扫描整轮重来 */
 static void retry_cb(void *arg)
 {
     (void) arg;
 
     if (s_conn != BLE_HS_CONN_HANDLE_NONE) {
-        /* 断链还没完成，2 秒后再看 */
+        /* BUG-08: 断链还没完成，2 秒后再看；但要有上限，
+           ble_gap_terminate 失败或 DISCONNECT 丢失时不能无限停在"重试中" */
+        if (++s_retry_wait > RETRY_WAIT_MAX) {
+            ESP_LOGE(TAG, "重试等待断链超时，强制落地");
+            s_conn = BLE_HS_CONN_HANDLE_NONE;   /* 断链事件已丢失，强制清理 */
+            s_finishing = false;
+            if (s_tmo) {
+                esp_timer_stop(s_tmo);
+            }
+            if (s_retry_tmo) {
+                esp_timer_stop(s_retry_tmo);
+            }
+            set_status(ESL_ERROR, "重试失败（断链超时）");
+            return;
+        }
         if (s_retry_tmo) {
             esp_timer_start_once(s_retry_tmo, 2LL * 1000 * 1000);
         }
         return;
     }
 
+    s_retry_wait = 0;
     ESP_LOGW(TAG, "重试：重新扫描价签");
     if (s_tmo) {
         esp_timer_stop(s_tmo);
@@ -1377,10 +1481,13 @@ static void send_next(void)
         return;
     case 7:
         {
-            /* 厂商 webtool：01 01 = 全屏更新，01 00 = 局部更新 */
-            uint8_t cm[2] = { 0x01, (uint8_t) (s_partial ? 0x00 : 0x01) };
+            /* 厂商 webtool：01 01 = 全屏更新，01 00 = 局部更新。
+               注意 s_partial（是否跳过未变化的数据块）和这一位是两回事：
+               数据块必须整屏发（发半截会花屏），能试的只有这一位。 */
+            uint8_t cm[2] = { 0x01, (uint8_t) (s_refresh_partial ? 0x00 : 0x01) };
             s_phase = 9;
-            ESP_LOGI(TAG, "%s", s_partial ? "推图：局部刷新（只刷变化区）" : "推图：整屏刷新");
+            ESP_LOGI(TAG, "%s", s_refresh_partial ? "推图：局部刷新（01 00，实验）"
+                                                   : "推图：整屏刷新（01 01）");
             issue(s_img_chr, cm, 2);
         }
         return;
@@ -1397,6 +1504,9 @@ static void send_next(void)
             memcpy(s_last_img, s_img, (size_t) (PLANE * 2));
             s_last_img_valid = true;
         }
+        /* 把"屏幕上是哪个固件版本"落到 NVS：升级后如果一直没推，
+           价签上的版本号就会停在旧的，主循环靠这个值判断要不要强制补推 */
+        remember_pushed_version();
 
         /* 刷新指令已发完：这次推送到此为止，主动断链并把状态落地。
            以前这里只把 s_phase 改成 10 就 return，没有后续 GATT 操作，
@@ -1635,6 +1745,9 @@ esp_err_t esl_ble_tracker_scan(uint32_t ms)
     p.itvl = 160;                 /* 100ms */
     p.window = 80;                /* 50ms，约 50% 占空比 */
 
+    /* BUG-18: 先递增序号，再 cancel 旧扫描 —— 旧扫描迟到的 DISC_COMPLETE
+       带的是旧序号，会被 gap_event 丢弃，不会误判成本轮标签扫描结束 */
+    uint32_t my_seq = ++s_disc_seq;
     if (s_scanning) {
         ble_gap_disc_cancel();
         s_scanning = false;
@@ -1645,7 +1758,8 @@ esp_err_t esl_ble_tracker_scan(uint32_t ms)
         s_trk_mode = true;
     }
     s_trk_start_us = esp_timer_get_time();
-    if (ble_gap_disc(s_own_addr_type, (int32_t) ms, &p, gap_event, NULL) != 0) {
+    if (ble_gap_disc(s_own_addr_type, (int32_t) ms, &p, gap_event,
+                     (void *) (uintptr_t) my_seq) != 0) {
         s_trk_mode = false;
         tracker_scan_finish(0);
         ESP_LOGW(TAG, "标签扫描启动失败");
@@ -1662,6 +1776,11 @@ static void trk_task(void *arg)
 {
     uint32_t ms = (uint32_t) (uintptr_t) arg;
     if (esl_ble_tracker_scan(ms) != ESP_OK) {
+        /* 必须在所有失败路径清 s_trk_mode：esl_ble_tracker_scan() 在
+           stack_ensure() 失败时直接 return，不清理。若不清，s_trk_mode
+           永久为 true，start_scan() 每次都跳过，价签再也不会被扫描。 */
+        s_trk_mode = false;
+        s_scanning = false;
         tracker_scan_finish(0);
     }
     vTaskDelete(NULL);
@@ -1707,12 +1826,14 @@ static void start_scan(void)
        推图一天一次、扫描只需一两秒，优先保证"一搜就有"。 */
     p.itvl = 80;         /* 50ms（单位 0.625ms） */
     p.window = 80;       /* 50ms，占空比 100% */
+    uint32_t my_seq = ++s_disc_seq;   /* BUG-18: 区分新旧扫描的完成事件 */
     if (s_scanning) {
         ble_gap_disc_cancel();
         s_scanning = false;
     }
     set_status(ESL_SCANNING, "扫描价签中");
-    if (ble_gap_disc(s_own_addr_type, 8000, &p, gap_event, NULL) != 0) {
+    if (ble_gap_disc(s_own_addr_type, 8000, &p, gap_event,
+                     (void *) (uintptr_t) my_seq) != 0) {
         fail_cleanup("扫描失败");
         return;
     }
@@ -1723,6 +1844,11 @@ static int gap_event(struct ble_gap_event *ev, void *arg)
 {
     switch (ev->type) {
     case BLE_GAP_EVENT_DISC: {
+        /* BUG-18: 只认当前这一轮 discovery 的包，
+           取消旧扫描后它迟到的包不能再喂给 tracker_scan */
+        if (arg != (void *) (uintptr_t) s_disc_seq) {
+            return 0;
+        }
         const struct ble_gap_disc_desc *d = &ev->disc;
         if (d->length_data == 0) {
             return 0;
@@ -1773,6 +1899,7 @@ static int gap_event(struct ble_gap_event *ev, void *arg)
                  d->addr.val[5], d->addr.val[4], d->addr.val[3],
                  d->addr.val[2], d->addr.val[1], d->addr.val[0], d->rssi);
         if (s_scanning) {
+            s_disc_seq++;              /* 取消扫描后，后续迟到的广播包一律忽略 */
             ble_gap_disc_cancel();
             s_scanning = false;
         }
@@ -1783,6 +1910,10 @@ static int gap_event(struct ble_gap_event *ev, void *arg)
         return 0;
     }
     case BLE_GAP_EVENT_DISC_COMPLETE:
+        /* BUG-18: 被取消的旧扫描的完成事件不能提前结束新扫描 */
+        if (arg != (void *) (uintptr_t) s_disc_seq) {
+            return 0;
+        }
         if (s_trk_mode) {
             s_trk_mode = false;
             s_scanning = false;
@@ -2051,6 +2182,7 @@ esp_err_t esl_ble_stack_ensure(void)
 void esl_ble_abort(void)
 {
     if (s_scanning) {
+        s_disc_seq++;              /* BUG-18: 让被取消扫描的迟到事件失效 */
         ble_gap_disc_cancel();
         s_scanning = false;
     }
@@ -2145,6 +2277,60 @@ const uint8_t *esl_ble_image(size_t *len)
     return s_img;
 }
 
+/* ---------------- 版本号记账 / 刷新方式 ---------------- */
+
+#define ESL_EXT_NS "ext"        /* 和 main 的 ext 命名空间共用，别改成别的 */
+
+static void ver_cache_load(void)
+{
+    if (s_ver_saved_loaded) {
+        return;
+    }
+    s_ver_saved_loaded = true;
+    nvs_handle_t h;
+    if (nvs_open(ESL_EXT_NS, NVS_READONLY, &h) == ESP_OK) {
+        size_t n = sizeof(s_ver_saved);
+        if (nvs_get_str(h, "eslver", s_ver_saved, &n) != ESP_OK) {
+            s_ver_saved[0] = '\0';
+        }
+        nvs_close(h);
+    }
+}
+
+/* 价签画面右上角印着固件版本号（v2.27.x YING）。刷完固件如果一直没推，
+   屏上就永远停在旧版本 —— 主循环用 NVS 里的 eslver 判断要不要强制补推一次。 */
+static void remember_pushed_version(void)
+{
+    const esp_app_desc_t *ad = esp_app_get_description();
+    if (ad == NULL || ad->version[0] == '\0') {
+        return;
+    }
+    ver_cache_load();
+    if (strcmp(s_ver_saved, ad->version) == 0) {
+        return;                     /* 已经记过，别反复写 NVS */
+    }
+    nvs_handle_t h;
+    if (nvs_open(ESL_EXT_NS, NVS_READWRITE, &h) == ESP_OK) {
+        if (nvs_set_str(h, "eslver", ad->version) == ESP_OK) {
+            nvs_commit(h);
+            snprintf(s_ver_saved, sizeof(s_ver_saved), "%s", ad->version);
+            ESP_LOGI(TAG, "价签已记账: v%s", ad->version);
+        }
+        nvs_close(h);
+    }
+}
+
+void esl_ble_set_refresh_partial(bool on)
+{
+    s_refresh_partial = on;
+    ESP_LOGW(TAG, "刷新方式 -> %s", on ? "局部 01 00（实验）" : "整屏 01 01");
+}
+
+bool esl_ble_get_refresh_partial(void)
+{
+    return s_refresh_partial;
+}
+
 /* manual=true：用户按了键，绕过"网络未就绪"检查
    （推价签走蓝牙，本来就不需要联网） */
 static esp_err_t push_common(bool info, bool manual)
@@ -2156,7 +2342,10 @@ static esp_err_t push_common(bool info, bool manual)
         memcmp(s_img, s_last_img, (size_t) (PLANE * 2)) == 0) {
         set_status(ESL_DONE, "无变化");
         ESP_LOGI(TAG, "画面和上次一样，跳过推送");
-        return ESP_OK;
+        /* 返回一个明确的"没推"错误，别用 ESP_OK：
+           调用方（每日刷屏）靠返回值记账，假成功会把"无天气"的旧画面
+           记成"今天已推"，当天再无纠错机会。 */
+        return ESP_ERR_NOT_FOUND;
     }
     if (!esl_net_ready) {
         if (!manual) {
@@ -2202,11 +2391,13 @@ bool esl_ble_stack_up(void) { return s_stack_owned; }
 /* 别的组件（如标签扫描）占着协议栈时，别让 main 把它拆了 */
 void esl_ble_stack_hold(bool on)
 {
+    portENTER_CRITICAL(&s_ble_lock);
     if (on) {
         s_stack_holds++;
     } else if (s_stack_holds > 0) {
         s_stack_holds--;
     }
+    portEXIT_CRITICAL(&s_ble_lock);
 }
 
 void esl_ble_release(void)

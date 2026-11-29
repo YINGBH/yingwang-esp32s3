@@ -17,8 +17,25 @@ static const char *TAG = "netmon";
 #define PROBE_TIMEOUT_MS  1500
 
 static netmon_t s_stats;
+/* 用静态内存建互斥量：netmon_start() 目前没有调用者，不能只在那里建锁，
+   否则所有 API 都会因 s_lock==NULL 直接返回、流量恒 0（BUG-53）。
+   首次调用任意 API 时惰性创建，静态内存避免在临界区里 malloc。 */
+static StaticSemaphore_t s_lock_mem;
 static SemaphoreHandle_t s_lock = NULL;
+static portMUX_TYPE s_init_lock = portMUX_INITIALIZER_UNLOCKED;
 static uint32_t s_online_since = 0;   /* 秒级时间戳 */
+
+static SemaphoreHandle_t get_lock(void)
+{
+    if (s_lock == NULL) {
+        portENTER_CRITICAL(&s_init_lock);
+        if (s_lock == NULL) {
+            s_lock = xSemaphoreCreateMutexStatic(&s_lock_mem);
+        }
+        portEXIT_CRITICAL(&s_init_lock);
+    }
+    return s_lock;
+}
 
 /* 取当前默认网关地址，拿不到返回 0 */
 static uint32_t gateway_addr(void)
@@ -119,7 +136,12 @@ static void __attribute__((unused)) netmon_task(void *arg)
         struct timeval now;
         gettimeofday(&now, NULL);
 
-        xSemaphoreTake(s_lock, portMAX_DELAY);
+        SemaphoreHandle_t lock = get_lock();
+        if (lock == NULL) {
+            vTaskDelay(pdMS_TO_TICKS(PROBE_INTERVAL_MS));
+            continue;
+        }
+        xSemaphoreTake(lock, portMAX_DELAY);
 
         s_stats.rtt_ms = rtt;
         push_history(rtt);
@@ -138,7 +160,7 @@ static void __attribute__((unused)) netmon_task(void *arg)
             s_stats.online_seconds = (uint32_t) (now.tv_sec - s_online_since);
         }
 
-        xSemaphoreGive(s_lock);
+        xSemaphoreGive(lock);
 
         vTaskDelay(pdMS_TO_TICKS(PROBE_INTERVAL_MS));
     }
@@ -146,6 +168,12 @@ static void __attribute__((unused)) netmon_task(void *arg)
 
 void netmon_start(void)
 {
+    /* 顺手把锁建出来（API 里也有惰性兜底），保证被动统计可用（BUG-53） */
+    if (get_lock() == NULL) {
+        ESP_LOGE(TAG, "互斥量创建失败，流量/重连统计不可用");
+        return;
+    }
+
     /* 已停用：原来每 5 秒建一次 TCP 连接探网关，
        连接关闭后进 TIME_WAIT（60 秒），16 个 socket 里长期有 12 个被占住，
        导致天气/门户的 socket 申请失败（getaddrinfo 报错、sock < 0）。
@@ -164,33 +192,37 @@ void netmon_start(void)
 void netmon_get(netmon_t *out)
 {
     if (out == NULL) return;
-    if (s_lock == NULL) {
+    SemaphoreHandle_t lock = get_lock();
+    if (lock == NULL) {
         memset(out, 0, sizeof(*out));
         out->rtt_ms = -1;
         out->rtt_avg_ms = -1;
         return;
     }
-    xSemaphoreTake(s_lock, portMAX_DELAY);
+    xSemaphoreTake(lock, portMAX_DELAY);
     *out = s_stats;
-    xSemaphoreGive(s_lock);
+    xSemaphoreGive(lock);
 }
 
 void netmon_note_reconnect(void)
 {
-    if (s_lock == NULL) return;
-    xSemaphoreTake(s_lock, portMAX_DELAY);
+    SemaphoreHandle_t lock = get_lock();
+    if (lock == NULL) return;
+    xSemaphoreTake(lock, portMAX_DELAY);
     s_stats.reconnect_count++;
     s_online_since = 0;
     s_stats.online = false;
-    xSemaphoreGive(s_lock);
-    ESP_LOGW(TAG, "记录一次重连，累计 %u 次", (unsigned) s_stats.reconnect_count);
+    uint32_t count = s_stats.reconnect_count;
+    xSemaphoreGive(lock);
+    ESP_LOGW(TAG, "记录一次重连，累计 %u 次", (unsigned) count);
 }
 
 void netmon_add_bytes(uint32_t in, uint32_t out)
 {
-    if (s_lock == NULL) return;
-    xSemaphoreTake(s_lock, portMAX_DELAY);
+    SemaphoreHandle_t lock = get_lock();
+    if (lock == NULL) return;
+    xSemaphoreTake(lock, portMAX_DELAY);
     s_stats.bytes_in += in;
     s_stats.bytes_out += out;
-    xSemaphoreGive(s_lock);
+    xSemaphoreGive(lock);
 }

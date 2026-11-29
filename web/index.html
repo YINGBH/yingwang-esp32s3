@@ -105,6 +105,8 @@
   <div class="row"><label>息屏 分钟</label><input type="number" id="screen_off" min="0" max="60"></div>
   <div class="row"><label>充电时也熄屏</label><input type="checkbox" id="charge_off" style="width:22px;height:22px;flex:0 0 auto"></div>
   <div class="row"><label>熄屏亮度 0-100</label><input type="number" id="off_bright" min="0" max="100" placeholder="0=全黑清屏；>0 低亮度常显"></div>
+  <div class="row"><label>夜间只显示时间</label><input type="checkbox" id="night_lite" style="width:22px;height:22px;flex:0 0 auto"></div>
+  <div style="opacity:.6;font-size:12px;line-height:1.6;margin:-4px 0 6px 2px">22:00~06:00 关 WiFi 时生效：亮度降到 10，黑底只显示 HH:MM，分钟级刷新（默认开启）。按键可临时唤醒 60 秒。</div>
   <div class="row">
     <label>主题</label>
     <select id="theme" style="flex:1;min-width:0;padding:6px;border-radius:8px">
@@ -161,7 +163,10 @@
   </div>
   <div class="row">
     <label>墨水屏自定义文字</label>
-    <input type="text" id="esl_text" maxlength="16" placeholder="一行小字，如 今天也要加油（留空不显示）">
+    <input type="text" id="esl_text" maxlength="32" placeholder="一行小字，支持长句（留空不显示）">
+    <label style="width:auto;flex:0 0 auto;font-weight:400;white-space:nowrap">
+      <input type="checkbox" id="daily_hito" style="width:20px;height:20px"> 每天自动换
+    </label>
     <button id="btnHito" class="ghost" disabled title="联网拉一句一言（拉不到用内置句库）">拉一句</button>
   </div>
   <div class="row">
@@ -453,6 +458,8 @@ function renderStatus(o) {
   if (document.activeElement !== $('screen_off')) $('screen_off').value = c.screen_off ?? 0;
   $('charge_off').checked = (c.charge_off ?? 0) != 0;
   if (document.activeElement !== $('off_bright')) $('off_bright').value = c.off_bright ?? 0;
+  $('night_lite').checked = (c.night_lite ?? 1) != 0;
+  $('daily_hito').checked = (c.daily_hito ?? 1) != 0;
   /* 主题：-1 = 自定义，用 bg/accent 两个颜色回填 */
   {
     const tid = (c.theme ?? 0);
@@ -875,6 +882,8 @@ $('btnSave').onclick = async () => {
     ['screen_off', $('screen_off').value],
     ['charge_off', $('charge_off').checked ? 1 : 0],
     ['off_bright', $('off_bright').value],
+    ['night_lite', $('night_lite').checked ? 1 : 0],
+    ['daily_hito', $('daily_hito').checked ? 1 : 0],
   ];
   /* 主题：内置主题只发 theme；自定义则发 bg + accent。
      注意：下面这些设置与主题选择无关，必须无条件下发——

@@ -33,6 +33,23 @@ static esp_timer_handle_t s_recon_tmo;     /* 退避重连定时器 */
 static char s_ssid[33];
 static volatile bool s_connected;
 static bool s_wifi_inited = false;
+static volatile int s_last_reason = -1;    /* 最近一次断连 reason，0 = 连着 */
+static volatile int64_t s_connect_ms = 0;  /* 最近一次发起 connect 的时刻 */
+static volatile bool s_dns_dirty = false;  /* 拿到 IP 后需要重设 DNS（由主任务补） */
+
+/* 扫描结果缓存：主循环每次断连都想知道 RSSI，但扫描一次要 2~3 秒，
+   且会打断正在进行的关联。20 秒内复用同一 SSID 的结果。 */
+#define SCAN_CACHE_MS 20000
+static int8_t s_scan_rssi = WIFI_RSSI_UNKNOWN;
+static int64_t s_scan_ms = 0;
+static char s_scan_ssid[33];
+
+/* 发起连接统一走这里：记时刻，供 RSSI 查询判断"是否正在关联" */
+static void start_connect(void)
+{
+    s_connect_ms = esp_timer_get_time() / 1000;
+    s_connecting = true;
+}
 
 
 /* 只设置 DNS（不碰 IP，避免再次触发 GOT_IP 事件）。
@@ -123,29 +140,24 @@ static void apply_dns_only(void)
         return;
     }
     busy = true;
-    esp_netif_dns_info_t dns = { 0 };
-    dns.ip.type = ESP_IPADDR_TYPE_V4;
-    /* 网关优先：同一网络下手机用路由器 DNS 解析正常，
-       板子用公共 DNS 却反复 getaddrinfo 202。公共 DNS 只做兜底。 */
-    esp_netif_ip_info_t ipi;
-    bool got_gw = (esp_netif_get_ip_info(s_netif, &ipi) == ESP_OK && ipi.gw.addr != 0);
-    if (got_gw) {
-        dns.ip.u_addr.ip4.addr = ipi.gw.addr;
-        esp_netif_set_dns_info(s_netif, ESP_NETIF_DNS_MAIN, &dns);
-    }
-    dns.ip.u_addr.ip4.addr = esp_ip4addr_aton("223.5.5.5");
-    busy = false;
 
-    /* 统一交给轮换逻辑设置（会处理"没有网关"的情况） */
+    /* 统一由轮换逻辑设置 MAIN / BACKUP / FALLBACK（它内部会取网关、
+       没有网关时退回公共 DNS）。原来这里先单独设一次 MAIN、顺手给一个
+       用不上的变量赋了值，然后提前放开 busy —— 保护范围只覆盖前半段，
+       等于没保护，还把 sys_evt 的栈多压了一层。 */
     dns_apply_rot();
     ESP_LOGI(TAG, "DNS = %s", wifi_sta_dns_name());
+    busy = false;
 }
 
 static void recon_cb(void *arg)
 {
     (void) arg;
-    if (!s_connected) {
-        s_connecting = true;
+    /* 定时器触发时若已经有一路连接在进行，别再 connect：
+       两次 connect 撞车（尤其 reason=203）会互相打断关联，
+       表现为"第 13 次重连"越敲越被 AP 限流。 */
+    if (!s_connected && !s_connecting) {
+        start_connect();
         esp_err_t e = esp_wifi_connect();
         if (e != ESP_OK) {
             ESP_LOGW(TAG, "重连失败: %s", esp_err_to_name(e));
@@ -195,7 +207,7 @@ static void event_handler(void *arg, esp_event_base_t base,
             esp_wifi_set_inactive_time(WIFI_IF_STA, 60);   /* 不活跃 60 秒才断（默认 10） */
             ESP_LOGI(TAG, "已关闭省电、只启用 11bgn、不活跃超时 60 秒");
 
-            s_connecting = true;
+            start_connect();
             esp_wifi_connect();
         }
 
@@ -206,6 +218,7 @@ static void event_handler(void *arg, esp_event_base_t base,
         s_retry++;
         s_fail_streak++;
         int reason = e ? e->reason : -1;
+        s_last_reason = reason;
         ESP_LOGW(TAG, "断开（reason=%d），第 %d 次重连", reason, s_retry);
 
         /* 按用户要求：**不再重启 WiFi 驱动**。
@@ -234,12 +247,18 @@ static void event_handler(void *arg, esp_event_base_t base,
         ESP_LOGI(TAG, "拿到 IP: " IPSTR, IP2STR(&e->ip_info.ip));
         /* 拿到 IP 后再确认一次关闭省电：开机那次设置常被驱动忽略 */
         esp_wifi_set_ps(WIFI_PS_NONE);
-        /* 重连后把 DNS 再设一遍（只设 DNS，不动 IP：
-           动 IP 会再次触发 GOT_IP，形成无限递归）。 */
-        apply_dns_only();
+        /* 重连后要把 DNS 再设一遍（只设 DNS，不动 IP：
+           动 IP 会再次触发 GOT_IP，形成无限递归）。
+
+           但**不能在这里做**：这段跑在 sys_evt 任务里，而
+           esp_netif_set_dns_info 每次都是一次跨任务 IPC（阻塞等 tcpip 线程），
+           apply_dns_only 里连着 3 次 —— 实测把 sys_evt 的栈压到只剩 328 字节，
+           离溢出只差一次稍深一点的调用。改成置标志，由主任务去补。 */
+        s_dns_dirty = true;
         s_retry = 0;
         s_fail_streak = 0;
         s_connecting = false;
+        s_last_reason = 0;          /* 连着 = 没有"不在附近"这回事 */
         if (s_recon_tmo) {
             esp_timer_stop(s_recon_tmo);
         }
@@ -264,7 +283,14 @@ esp_err_t wifi_sta_start(const char *ssid, const char *password)
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     s_netif = esp_netif_create_default_wifi_sta();
- esp_netif_set_hostname(s_netif, "esp32-portal");
+    if (s_netif == NULL) {
+        ESP_LOGE(TAG, "创建 STA netif 失败（内存不足）");
+        return ESP_ERR_NO_MEM;
+    }
+    esp_err_t herr = esp_netif_set_hostname(s_netif, "esp32-portal");
+    if (herr != ESP_OK) {
+        ESP_LOGW(TAG, "设置 hostname 失败: %s", esp_err_to_name(herr));
+    }
     apply_static_ip__();   /* 有静态 IP 就先配上，DHCP 不再参与 */ /* 路由器设备列表里显示为 YING */
 
     wifi_init_config_t init_cfg = WIFI_INIT_CONFIG_DEFAULT();
@@ -347,6 +373,33 @@ esp_err_t wifi_sta_reload(const char *ssid, const char *password)
         return wifi_sta_start(ssid, password);
     }
 
+    /* ---- 去抖：同一组凭据不该反复断开重连 ----
+       主循环在"以为掉线"的时序里会连续调用本函数，日志形态就是
+       「配置已更新，正在连接 X」紧跟「断开（reason=8）」，
+       表现为连上 4 秒又主动断开、循环不止（一周掉线 18 次的头号嫌疑）。
+       两种情况直接返回：
+       1) 凭据没变，而且当前就连着 —— 没有任何要重连的理由；
+       2) 凭据没变，3 秒内刚重连过 —— 正在握手，再踢一次只会更糟。 */
+    {
+        static int64_t s_last_ms = 0;
+        static char s_last_ssid[33] = { 0 };
+        static char s_last_pass[65] = { 0 };
+        const char *pw = password ? password : "";
+        int64_t now_ms = esp_timer_get_time() / 1000;
+        bool same = (strcmp(s_last_ssid, ssid) == 0 && strcmp(s_last_pass, pw) == 0);
+        if (same && s_connected) {
+            ESP_LOGI(TAG, "已在连接 %s，跳过重复 reload", ssid);
+            return ESP_OK;
+        }
+        if (same && s_last_ms != 0 && now_ms - s_last_ms < 3000) {
+            ESP_LOGW(TAG, "3 秒内重复 reload（%s），忽略", ssid);
+            return ESP_OK;
+        }
+        strlcpy(s_last_ssid, ssid, sizeof(s_last_ssid));
+        strlcpy(s_last_pass, pw, sizeof(s_last_pass));
+        s_last_ms = now_ms;
+    }
+
     strlcpy(s_ssid, ssid, sizeof(s_ssid));
 
     wifi_config_t cfg = { 0 };
@@ -371,8 +424,13 @@ esp_err_t wifi_sta_reload(const char *ssid, const char *password)
         return err;
     }
 
+    /* 主循环直接 reload 发起 connect 时，必须停掉退避定时器，
+       否则 5 秒后定时器又 connect 一次，和这次关联撞车 → reason=203。 */
+    if (s_recon_tmo) {
+        esp_timer_stop(s_recon_tmo);
+    }
     ensure_recon_timer();
-    s_connecting = true;
+    start_connect();
     err = esp_wifi_connect();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "重连失败: %s", esp_err_to_name(err));
@@ -384,34 +442,69 @@ esp_err_t wifi_sta_reload(const char *ssid, const char *password)
 }
 
 /**
- * 扫一下目标 SSID 在不在附近，返回信号强度（dBm）；不在返回 -127。
- * 用来避免"目标热点根本没信号还一直重连"的空转。
+ * 扫一下目标 SSID 在不在附近，返回信号强度（dBm）；不在返回 WIFI_RSSI_ABSENT。
+ *
+ * 关键约束：**扫描要切信道，会把握手打断**。所以：
+ *   1. 已连接：直接问驱动要关联信息，绝不扫（扫一下就把连接踢了）；
+ *   2. 发起 connect 后 15 秒内：正在关联，返回 BUSY 让调用方别插手；
+ *   3. 20 秒内查过同一个 SSID：复用缓存，主循环每轮都扫会把关联踩死；
+ *   4. 扫描失败：返回 UNKNOWN，**不能**当成"不在附近"（原来一律返回 -127，
+ *      导致日志里出现"附近没有 HUAWEI YING"，1 秒后其实自己连上了）。
  */
 int8_t wifi_sta_target_rssi(const char *ssid)
 {
     if (ssid == NULL || ssid[0] == 0 || !s_wifi_inited) {
-        return -127;
+        return WIFI_RSSI_UNKNOWN;
     }
+
+    int64_t now = esp_timer_get_time() / 1000;
+
+    /* 1) 已经连着：从关联信息里读，不扫描 */
+    if (s_connected) {
+        wifi_ap_record_t ap;
+        if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+            return ap.rssi;
+        }
+        return WIFI_RSSI_UNKNOWN;
+    }
+
+    /* 2) 正在关联（刚发起 connect 15 秒内）：别扫，扫了就把握手打断 */
+    if (s_connecting && s_connect_ms > 0 && now - s_connect_ms < 15000) {
+        return WIFI_RSSI_BUSY;
+    }
+
+    /* 3) 缓存命中 */
+    if (s_scan_ms > 0 && now - s_scan_ms < SCAN_CACHE_MS
+        && strcmp(s_scan_ssid, ssid) == 0) {
+        return s_scan_rssi;
+    }
+
+    /* 4) 真正的阻塞扫描 */
     wifi_scan_config_t cfg = { 0 };
     cfg.show_hidden = true;
-    esp_err_t err = esp_wifi_scan_start(&cfg, true);      /* true = 阻塞扫描 */
+    esp_err_t err = esp_wifi_scan_start(&cfg, true);
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "扫描失败 %s", esp_err_to_name(err));
-        return -127;
+        /* 驱动忙 / 状态不对：什么都不知道，交给调用方决定 */
+        ESP_LOGW(TAG, "扫描没成功 %s（结论未知，不判「不在附近」）",
+                 esp_err_to_name(err));
+        return WIFI_RSSI_UNKNOWN;
     }
     uint16_t n = 0;
     esp_wifi_scan_get_ap_num(&n);
     if (n == 0) {
-        return -127;
+        s_scan_ms = esp_timer_get_time() / 1000;
+        s_scan_rssi = WIFI_RSSI_ABSENT;
+        strlcpy(s_scan_ssid, ssid, sizeof(s_scan_ssid));
+        return WIFI_RSSI_ABSENT;
     }
     if (n > 32) {
         n = 32;
     }
     wifi_ap_record_t *recs = calloc(n, sizeof(wifi_ap_record_t));
     if (recs == NULL) {
-        return -127;
+        return WIFI_RSSI_UNKNOWN;
     }
-    int8_t best = -127;
+    int8_t best = WIFI_RSSI_ABSENT;
     uint16_t got = n;
     if (esp_wifi_scan_get_ap_records(&got, recs) == ESP_OK) {
         for (uint16_t i = 0; i < got; i++) {
@@ -422,7 +515,17 @@ int8_t wifi_sta_target_rssi(const char *ssid)
         }
     }
     free(recs);
+
+    /* 结果入缓存：20 秒内不再重复扫 */
+    s_scan_ms = esp_timer_get_time() / 1000;
+    s_scan_rssi = best;
+    strlcpy(s_scan_ssid, ssid, sizeof(s_scan_ssid));
     return best;
+}
+
+int wifi_sta_last_reason(void)
+{
+    return s_last_reason;
 }
 
 void apply_static_ip__(void)
@@ -498,7 +601,7 @@ void wifi_sta_power(bool on)
         if (e != ESP_OK && e != ESP_ERR_WIFI_INIT_STATE) {
             ESP_LOGW(TAG, "esp_wifi_start: %s", esp_err_to_name(e));
         }
-        s_connecting = true;
+        start_connect();
         s_connected = false;
         esp_wifi_connect();
     } else {
@@ -533,7 +636,7 @@ void wifi_sta_hard_restart(void)
        esp_wifi_connect() 会返回 ESP_ERR_WIFI_CONN。这里重试几次等它就绪。 */
     s_retry = 0;
     s_fail_streak = 0;
-    s_connecting = true;
+    start_connect();
     esp_err_t e = ESP_ERR_WIFI_CONN;
     for (int i = 0; i < 10; i++) {
         vTaskDelay(pdMS_TO_TICKS(300));
@@ -547,6 +650,17 @@ void wifi_sta_hard_restart(void)
 
 void wifi_sta_force_reconnect(void)
 {
+    /* 全局最小间隔 30 秒：手动重连本身是"立刻试"，但主循环多个看门狗
+       （离线 5 分钟 / 3 分钟无探测 / UNREACHABLE）可能在同一轮都触发，
+       连着发几次 connect 会把 AP 敲进限流（reason=2/203 越敲越多）。
+       这里统一节流，真正的"我要立刻重连"最多等 30 秒。 */
+    static int64_t s_last_force_ms = 0;
+    int64_t now = esp_timer_get_time() / 1000;
+    if (s_last_force_ms != 0 && now - s_last_force_ms < 30000) {
+        ESP_LOGW(TAG, "强制重连 30 秒内刚做过，忽略本次（防 AP 限流）");
+        return;
+    }
+    s_last_force_ms = now;
     ESP_LOGW(TAG, "强制重连（手动重新认证）");
     s_retry = 0;
     s_fail_streak = 0;
@@ -556,7 +670,7 @@ void wifi_sta_force_reconnect(void)
     }
     esp_wifi_disconnect();
     vTaskDelay(pdMS_TO_TICKS(200));
-    s_connecting = true;
+    start_connect();
     esp_err_t e = esp_wifi_connect();
     ESP_LOGW(TAG, "强制重连发起: %s", esp_err_to_name(e));
 }
@@ -620,4 +734,14 @@ void wifi_sta_dump_dns(void)
 void wifi_sta_reapply_dns(void)
 {
     apply_dns_only();
+}
+
+/* 主任务侧：拿到 IP 后的 DNS 设置由这里补（见 event_handler 里的说明） */
+bool wifi_sta_take_dns_dirty(void)
+{
+    if (!s_dns_dirty) {
+        return false;
+    }
+    s_dns_dirty = false;
+    return true;
 }

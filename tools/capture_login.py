@@ -19,6 +19,7 @@
     python tools/capture_login.py probe
     python tools/capture_login.py probe --json portal.json
     python tools/capture_login.py proxy --port 8888
+    python tools/capture_login.py proxy --bind 127.0.0.1   # 只监听本机，默认即是
     python tools/capture_login.py check
 
 退出码：0 成功 / 1 没抓到（在线或不在校园网）/ 2 参数错误
@@ -114,6 +115,17 @@ def mask(s: str, keep_head=3, keep_tail=4) -> str:
     return s[:keep_head] + "****" + s[-keep_tail:]
 
 
+def header_get(headers, name: str, default: str = "") -> str:
+    """大小写不敏感取响应头：dict(r.headers) 的键大小写由服务器决定，
+    按精确 'Location' 取会漏掉 'location'/'LOCATION'（BUG-82）"""
+    if not headers:
+        return default
+    for k, v in headers.items():
+        if k.lower() == name.lower():
+            return v
+    return default
+
+
 def parse_params(text: str) -> dict:
     """从 URL / HTML / JS 里抠门户参数（大小写不敏感）"""
     found = {}
@@ -160,7 +172,7 @@ def probe(json_out: str | None) -> int:
             print(f"  {url}\n    -> 连不上（{type(e).__name__}）")
             continue
 
-        loc = hd.get("Location", "")
+        loc = header_get(hd, "Location")
         text = body.decode("utf-8", "replace")
         print(f"  {url}\n    -> HTTP {st}" + (f"，跳到 {loc}" if loc else ""))
 
@@ -192,7 +204,7 @@ def probe(json_out: str | None) -> int:
         return 1
 
     url, st, hd, body = hit
-    loc = hd.get("Location", "")
+    loc = header_get(hd, "Location")
     html = body.decode("utf-8", "replace")
 
     print("\n" + "=" * 60)
@@ -245,7 +257,8 @@ def probe(json_out: str | None) -> int:
             if st4 == 200 and b"PNG" in png[:8]:
                 os.makedirs(OUT_DIR, exist_ok=True)
                 fp = os.path.join(OUT_DIR, "captcha.png")
-                open(fp, "wb").write(png)
+                with open(fp, "wb") as f:      # 显式关闭句柄（BUG-81）
+                    f.write(png)
                 print(f"  验证码已存到 {fp}（{len(png)} 字节，用图片查看器打开看尺寸/字符集）")
         except Exception:
             pass
@@ -296,25 +309,51 @@ def probe(json_out: str | None) -> int:
 
 # ────────────────────────── proxy ──────────────────────────
 
-def proxy(port: int, out: str) -> int:
-    """本地 HTTP 代理：记录浏览器登录请求（密码打码）"""
+def proxy(port: int, out: str, bind: str = "127.0.0.1") -> int:
+    """本地 HTTP 代理：记录浏览器登录请求（密码/凭据打码）"""
     import http.client
     import socketserver
     import threading
     from http.server import BaseHTTPRequestHandler
+
+    MAX_BODY = 1024 * 1024          # 登录表单远用不了 1MB，防止恶意 Content-Length（BUG-80）
 
     os.makedirs(OUT_DIR, exist_ok=True)
     log_path = out or os.path.join(OUT_DIR, f"proxy-{time.strftime('%Y%m%d-%H%M%S')}.log")
     lock = threading.Lock()
     logf = open(log_path, "a", encoding="utf-8")
 
-    SECRET_KEYS = ("userpwd", "password", "passwd", "pwd", "pass")
+    SECRET_KEYS = ("userpwd", "password", "passwd", "pwd", "pass", "token")
 
     def note(text: str):
         with lock:
             print(text)
             logf.write(text + "\n")
             logf.flush()
+
+    def redact_url(url: str) -> str:
+        """只记 scheme://host/path 和 query 的字段名，值可能含账号/验证码/token（BUG-83）"""
+        try:
+            p = urllib.parse.urlsplit(url)
+            extra = ""
+            if p.query:
+                keys = [kv.split("=", 1)[0] for kv in p.query.split("&")]
+                extra = " (query 字段: " + ",".join(keys) + ")"
+            return f"{p.scheme}://{p.netloc}{p.path or '/'}{extra}"
+        except Exception:
+            return "<url>"
+
+    def redact_headers(headers) -> dict:
+        out_h = {}
+        for k, v in headers.items():
+            kl = k.lower()
+            if kl in ("cookie", "set-cookie", "authorization", "proxy-authorization"):
+                out_h[k] = "***"
+            elif kl in ("location", "referer") and v and "://" in v:
+                out_h[k] = redact_url(v)
+            else:
+                out_h[k] = v
+        return out_h
 
     def scrub(body: bytes) -> str:
         txt = body.decode("utf-8", "replace")
@@ -334,19 +373,37 @@ def proxy(port: int, out: str) -> int:
                 self.send_error(400, "只支持明文 HTTP")
                 return
             u = urllib.parse.urlsplit(url)
-            body = None
-            if "Content-Length" in self.headers:
-                body = self.rfile.read(int(self.headers["Content-Length"]))
+            if not u.hostname:
+                self.send_error(400, "URL 里没有主机名")
+                return
+            try:
+                upstream_port = u.port or 80
+            except ValueError:
+                self.send_error(400, "URL 里端口非法")
+                return
 
-            note(f"\n>>> {time.strftime('%H:%M:%S')} {self.command} {url}")
+            body = None
+            cl = self.headers.get("Content-Length")
+            if cl is not None:
+                try:
+                    n = int(cl)
+                except (TypeError, ValueError):
+                    self.send_error(400, "Content-Length 非法")
+                    return
+                if n < 0 or n > MAX_BODY:
+                    self.send_error(413, "Content-Length 过大")
+                    return
+                body = self.rfile.read(n)
+
+            note(f"\n>>> {time.strftime('%H:%M:%S')} {self.command} {redact_url(url)}")
             interesting = {k: v for k, v in self.headers.items()
                            if k.lower() in ("referer", "cookie", "content-type", "host")}
-            for k, v in interesting.items():
+            for k, v in redact_headers(interesting).items():
                 note(f"    {k}: {v}")
             if body:
                 note(f"    body: {scrub(body)}")
 
-            conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=20)
+            conn = http.client.HTTPConnection(u.hostname, upstream_port, timeout=20)
             path = (u.path or "/") + (("?" + u.query) if u.query else "")
             headers = {k: v for k, v in self.headers.items()
                        if k.lower() not in ("proxy-connection", "connection", "host")}
@@ -365,7 +422,7 @@ def proxy(port: int, out: str) -> int:
             note(f"    <<< HTTP {resp.status}")
             for k, v in resp.getheaders():
                 if k.lower() in ("set-cookie", "location"):
-                    note(f"    {k}: {v}")
+                    note(f"    {k}: {redact_headers({k: v})[k]}")
 
             self.send_response(resp.status)
             for k, v in resp.getheaders():
@@ -384,17 +441,20 @@ def proxy(port: int, out: str) -> int:
         daemon_threads = True
 
     try:
-        srv = Server(("0.0.0.0", port), Handler)
+        srv = Server((bind, port), Handler)
     except OSError as e:
+        logf.close()                    # 端口占用提前返回也要关日志文件（BUG-81）
         print(f"端口 {port} 起不来：{e}（换 --port 试试）")
         return 2
 
     print("=" * 60)
-    print(f"代理已启动：127.0.0.1:{port}")
+    print(f"代理已启动：{bind}:{port}")
+    if bind not in ("127.0.0.1", "localhost"):
+        print("警告：监听地址不是本机回环，同网段任何人都能用它代理并看到明文请求！")
     print(f"日志：{log_path}")
     print("=" * 60)
     print("接下来：")
-    print("  1. 浏览器/系统代理设成 127.0.0.1:%d（或手机连同一个 WiFi 手动配代理）" % port)
+    print("  1. 浏览器/系统代理设成 %s:%d（手机连同一 WiFi 时需 --bind 改监听地址）" % (bind, port))
     print("  2. 浏览器随便打开一个 http 网站，等门户跳出来，正常登录一次")
     print("  3. 回到这个窗口看记录（密码字段已经打成 ***）")
     print("  4. Ctrl+C 结束")
@@ -414,7 +474,7 @@ def check() -> int:
     for url in PROBES[:2]:
         try:
             st, hd, _ = http(url, timeout=4)
-            loc = hd.get("Location", "")
+            loc = header_get(hd, "Location")
             if st in (301, 302, 303, 307, 308):
                 print(f"{url} -> HTTP {st} 跳到 {loc}")
                 print("结论：**需要认证**（被门户拦了）")
@@ -437,13 +497,15 @@ def main() -> int:
                     choices=["probe", "proxy", "check"])
     ap.add_argument("--json", help="probe 结果写到这个 JSON 文件")
     ap.add_argument("--port", type=int, default=8888, help="proxy 监听端口")
+    ap.add_argument("--bind", default="127.0.0.1",
+                    help="proxy 监听地址（默认 127.0.0.1，不要随便改成 0.0.0.0）")
     ap.add_argument("--out", help="proxy 日志文件")
     a = ap.parse_args()
 
     if a.mode == "probe":
         return probe(a.json)
     if a.mode == "proxy":
-        return proxy(a.port, a.out)
+        return proxy(a.port, a.out, a.bind)
     return check()
 
 

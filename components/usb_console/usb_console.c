@@ -42,6 +42,8 @@ void app_wifi_night(bool on);
 void app_set_rotation(int deg);
 void bsp_display_set_gap_adj(int x, int y);
 void app_set_portal_auth(bool on);
+void app_set_esl_partial(bool on);
+void app_ui_wake(void);
 #include "esl_ble.h"
 #include "hitokoto.h"
 
@@ -251,6 +253,11 @@ static void send_status(void)
     /* 熄屏策略：插电是否也熄屏 / 熄屏后背光（0=全黑，>0=低亮度常显） */
     cJSON_AddNumberToObject(c, "charge_off", cfg.charge_off);
     cJSON_AddNumberToObject(c, "off_bright", cfg.off_bright);
+    /* 夜间极简省电：22:00~06:00 关 WiFi 时只显示时间、背光 10
+       （用生效值，老配置没设过也返回 1，和板子实际行为一致） */
+    cJSON_AddNumberToObject(c, "night_lite", config_night_lite(&cfg));
+    /* 每日一言：老配置没设过也返回 1，和板子实际行为一致 */
+    cJSON_AddNumberToObject(c, "daily_hito", config_daily_hito(&cfg));
     /* 主题：-1 = 自定义（用下面两个颜色），0..4 = 内置 */
     cJSON_AddNumberToObject(c, "theme", cfg.theme_id == 0xFF ? -1 : (int) cfg.theme_id);
     cJSON_AddNumberToObject(c, "theme_bg", cfg.theme_bg);
@@ -270,8 +277,9 @@ static void send_status(void)
     cJSON_AddNumberToObject(c, "batt_used", cfg.batt_used_min);
     cJSON_AddNumberToObject(c, "batt_est", cfg.batt_est_hours);
     cJSON_AddNumberToObject(c, "esl_layout", cfg.esl_layout);
+    cJSON_AddNumberToObject(c, "esl_partial", esl_ble_get_refresh_partial() ? 1 : 0);
     cJSON_AddNumberToObject(c, "esl_opts", config_esl_opts(&cfg));
-    cJSON_AddStringToObject(c, "esl_text", cfg.esl_text);
+    cJSON_AddStringToObject(c, "esl_text", config_esl_text(&cfg));
     /* 站点参数：门户地址 / AC IP / 校园网 SSID，网页后台用这三项回填输入框 */
     cJSON_AddStringToObject(c, "portal_base", cfg.portal_base);
     cJSON_AddStringToObject(c, "portal_ac", cfg.portal_ac_ip);
@@ -285,6 +293,43 @@ static void send_status(void)
         reply_err("oom");
     }
     cJSON_Delete(root);
+}
+
+/* UTF-8 安全拷贝：strlcpy 可能把一个多字节汉字截成半截，
+   下游 bsp_display 解码会出乱码甚至越界。截到完整字符边界为止。 */
+static void utf8_strlcpy(char *dst, const char *src, size_t cap)
+{
+    if (cap == 0) {
+        return;
+    }
+    size_t srclen = strlen(src);
+    strlcpy(dst, src, cap);
+    /* 只有真的装不下被截断时，末尾才可能是半截汉字，需要回退。
+       注意：绝不能无条件删末尾续字节——完整汉字的最后一个字节本身就是
+       续字节（如「待」= E5 BE 85），那样会把每个中文配置的末字吃掉，
+       残留半截字节 0xE5 在价签上显示成「?」。 */
+    if (srclen < cap) {
+        return;                /* 没截断：原样保留 */
+    }
+    size_t len = strlen(dst);
+    /* 从末尾往前退，n 停在"最后一个字符的前导字节下标 + 1"
+       （判断的是 dst[n-1]），所以前导字节下标是 n-1，不是 n。 */
+    size_t n = len;
+    while (n > 0 && (((unsigned char) dst[n - 1] & 0xC0) == 0x80)) {
+        n--;
+    }
+    if (n == 0) {
+        dst[0] = '\0';         /* 整串都是续字节（异常）：清空 */
+        return;
+    }
+    size_t start = n - 1;      /* 最后一个字符的前导字节下标 */
+    unsigned char lead = (unsigned char) dst[start];
+    size_t need = (lead < 0x80) ? 1 :
+                  ((lead & 0xE0) == 0xC0) ? 2 :
+                  ((lead & 0xF0) == 0xE0) ? 3 : 4;
+    if (len - start < need) {
+        dst[start] = '\0';     /* 字符不完整，删掉整个半截字符 */
+    }
 }
 
 static void do_set(char *kv)
@@ -315,7 +360,9 @@ static void do_set(char *kv)
     bool theme_changed = false;
     bool known = true;
 
-    /* ---- 闹钟 / 按键音（main.c 里的扩展设置）---- */
+    /* ---- 闹钟 / 按键音（main.c 里的扩展设置）----
+       alarm1..alarmN 是 1-based 键名，传给 alarm_set/app_alarm_get 的是 0-based 索引。
+       N 的上限必须和 main.c 的 ALARM_MAX 保持一致（当前 4）。 */
     if (strncmp(key, "alarm", 5) == 0 && key[5] >= '1' && key[5] <= '4') {
         int idx = key[5] - '1';
         int hh = 0, mm = 0, mask = 0, en = 1;
@@ -348,7 +395,7 @@ static void do_set(char *kv)
          portal_pass  = 门户/宽带密码（等价 pwd）
        旧的 pass/pwd 保留兼容——但这两个名字太像，确实把 WiFi 密码改坏过一次。 */
     if (strcmp(key, "ssid") == 0) {
-        strlcpy(cfg.wifi_ssid, val, sizeof(cfg.wifi_ssid));
+        utf8_strlcpy(cfg.wifi_ssid, val, sizeof(cfg.wifi_ssid));
         wifi_changed = true;
     } else if (strcmp(key, "pass") == 0 || strcmp(key, "wifi_pass") == 0) {
         strlcpy(cfg.wifi_pass, val, sizeof(cfg.wifi_pass));
@@ -401,7 +448,7 @@ static void do_set(char *kv)
         wifi_sta_set_static_ip(cfg.static_ip);
         wifi_changed = true;
     } else if (strcmp(key, "city") == 0) {
-        strlcpy(cfg.city, val, sizeof(cfg.city));
+        utf8_strlcpy(cfg.city, val, sizeof(cfg.city));
     } else if (strcmp(key, "portal_base") == 0 || strcmp(key, "portal_url") == 0) {
         /* 门户地址：改成 "-" 或空串就回到编译期默认值 */
         if (strcmp(val, "-") == 0) {
@@ -420,7 +467,7 @@ static void do_set(char *kv)
         if (strcmp(val, "-") == 0) {
             cfg.portal_ssid[0] = '\0';
         } else {
-            strlcpy(cfg.portal_ssid, val, sizeof(cfg.portal_ssid));
+            utf8_strlcpy(cfg.portal_ssid, val, sizeof(cfg.portal_ssid));
         }
     } else if (strcmp(key, "lat") == 0) {
         strlcpy(cfg.lat, val, sizeof(cfg.lat));
@@ -446,6 +493,16 @@ static void do_set(char *kv)
         if (v < 0) v = 0;
         if (v > 100) v = 100;
         cfg.off_bright = (uint8_t) v;
+    } else if (strcmp(key, "night_lite") == 0) {
+        /* 1 = 夜间关 WiFi 时亮度 10 + 只显示 HH:MM（默认）；0 = 保持原来的时钟页 */
+        cfg.night_lite = (uint8_t) (atoi(val) != 0);
+        cfg.night_lite_valid = 1;
+        ESP_LOGI(TAG, "夜间极简省电：%s", cfg.night_lite ? "开" : "关");
+    } else if (strcmp(key, "daily_hito") == 0) {
+        /* 1 = 每天首次联网自动换一句一言（默认）；0 = 保留自定义文字不自动换 */
+        cfg.daily_hito = (uint8_t) (atoi(val) != 0);
+        cfg.daily_hito_valid = 1;
+        ESP_LOGI(TAG, "每日一言自动换：%s", cfg.daily_hito ? "开" : "关");
     } else if (strcmp(key, "theme") == 0) {
         /* 内置主题序号 0..BSP_THEME_COUNT-1；-1 表示自定义（配合 theme_bg/accent） */
         int v = atoi(val);
@@ -473,7 +530,7 @@ static void do_set(char *kv)
         if (strcmp(val, "-") == 0) {
             cfg.deco_tag[0] = '\0';
         } else {
-            strlcpy(cfg.deco_tag, val, sizeof(cfg.deco_tag));
+            utf8_strlcpy(cfg.deco_tag, val, sizeof(cfg.deco_tag));
         }
         bsp_deco_set(cfg.deco_border, cfg.deco_icon, cfg.deco_tag);
         theme_changed = true;
@@ -503,7 +560,10 @@ static void do_set(char *kv)
         cfg.batt_used_min = (uint16_t) v;
     } else if (strcmp(key, "esl_layout") == 0) {
         cfg.esl_layout = (uint8_t) ((atoi(val) != 0) ? 1 : 0);
-        esl_ble_set_ui(cfg.esl_layout, config_esl_opts(&cfg), cfg.esl_text);
+        esl_ble_set_ui(cfg.esl_layout, config_esl_opts(&cfg), config_esl_text(&cfg));
+    } else if (strcmp(key, "esl_partial") == 0) {
+        /* 实验：1 = 局部刷新 01 00，看这块三色屏认不认（不认就 0 恢复） */
+        app_set_esl_partial(atoi(val) != 0);
     } else if (strcmp(key, "esl_opts") == 0) {
         int v = atoi(val);
         if (v < 0) {
@@ -511,14 +571,15 @@ static void do_set(char *kv)
         }
         cfg.esl_opts = (uint8_t) (v & 0x0F);
         cfg.esl_opts_valid = 1;      /* 显式设置：0 也照存，不再替换成全开 */
-        esl_ble_set_ui(cfg.esl_layout, cfg.esl_opts, cfg.esl_text);
+        esl_ble_set_ui(cfg.esl_layout, cfg.esl_opts, config_esl_text(&cfg));
     } else if (strcmp(key, "esl_text") == 0) {
+        cfg.esl_text_long_valid = 1;
         if (strcmp(val, "-") == 0) {
-            cfg.esl_text[0] = '\0';
+            cfg.esl_text_long[0] = '\0';
         } else {
-            strlcpy(cfg.esl_text, val, sizeof(cfg.esl_text));
+            utf8_strlcpy(cfg.esl_text_long, val, sizeof(cfg.esl_text_long));
         }
-        esl_ble_set_ui(cfg.esl_layout, config_esl_opts(&cfg), cfg.esl_text);
+        esl_ble_set_ui(cfg.esl_layout, config_esl_opts(&cfg), config_esl_text(&cfg));
     } else if (strcmp(key, "theme_auto") == 0) {
         cfg.theme_auto = (uint8_t) (atoi(val) != 0);
     } else if (strcmp(key, "theme_day") == 0 || strcmp(key, "theme_night") == 0) {
@@ -541,16 +602,22 @@ static void do_set(char *kv)
         bg_set_slot(atoi(val));
         theme_changed = true;
     } else if (strcmp(key, "theme_bg") == 0 || strcmp(key, "theme_accent") == 0) {
-        /* 自定义主题：接受 0xRRGGBB（网页的 <input type=color>）或 0xRRRRGGGGBBBB 的 RGB565 */
-        unsigned long raw = strtoul(val, NULL, 0);
+        /* 自定义主题：网页传 0xRRGGBB（6 位），串口也接受 0xRRRR 的 RGB565。
+           按去掉前缀后的十六进制位数判断，不能按数值 >0xFFFF 判 ——
+           纯色 0x0000FF 数值只有 255，会被误当 RGB565 变黑。 */
+        const char *hex = val;
+        if (*hex == '#') hex++;
+        if (hex[0] == '0' && (hex[1] == 'x' || hex[1] == 'X')) hex += 2;
+        size_t hlen = strlen(hex);
+        unsigned long raw = strtoul(hex, NULL, 16);
         uint16_t c;
-        if (raw > 0xFFFFul) {
+        if (hlen >= 6) {
             int r = (int) ((raw >> 16) & 0xFF);
             int g = (int) ((raw >> 8) & 0xFF);
             int b = (int) (raw & 0xFF);
             c = (uint16_t) ((((r) & 0xF8) << 8) | (((g) & 0xFC) << 3) | ((b) >> 3));
         } else {
-            c = (uint16_t) raw;
+            c = (uint16_t) raw;   /* RGB565 */
         }
         if (key[6] == 'b') {
             cfg.theme_bg = c;
@@ -578,6 +645,9 @@ static void do_set(char *kv)
     /* 站点参数随时同步给门户组件，改完下一次认证就用新地址 */
     portal_set_site(cfg.portal_base, cfg.portal_ac_ip, cfg.portal_ssid);
 
+    /* 配置已经落盘，叫醒 UI 立刻重读（夜间极简模式最多睡 5 秒） */
+    app_ui_wake();
+
     ESP_LOGI(TAG, "串口改配置：%s", key);
     app_state_request(theme_changed ? APP_ACT_REDRAW :
                        (wifi_changed ? APP_ACT_RECONNECT : APP_ACT_RETRY));
@@ -595,40 +665,59 @@ static void bg_guard_cb(void *arg)
     esp_restart();
 }
 
+/* 后台任务回复：SHOT 抓帧期间 stdout 是二进制流，
+   这些 printf 会插进去破坏帧数据，此时直接丢弃。 */
+static void bg_reply(const char *fmt, ...)
+{
+    if (s_shot_busy) {
+        return;
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    vprintf(fmt, ap);
+    va_end(ap);
+    fflush(stdout);
+}
+
 /* 注销线程：12KB 栈，专门跑门户 HTTP */
+static volatile bool s_logout_busy = false;   /* 防连发：门户 HTTP 吃 12KB 栈，多个并发会 OOM */
+
 static void logout_task(void *arg)
 {
     (void) arg;
     char m[PORTAL_MAX_MSG] = {0};
     portal_login_t r = portal_logout(portal_last_wlan(), m, sizeof(m));
-    printf("{\"logout\":%d,\"msg\":\"%s\"}\n", (int) r, m);
-    fflush(stdout);
+    bg_reply("{\"logout\":%d,\"msg\":\"%s\"}\n", (int) r, m);
+    s_logout_busy = false;
     vTaskDelete(NULL);
 }
 
 /* HITO：后台拉一条一言 → 写 esl_text → 保存 → 重画价签 */
+static volatile bool s_hito_busy = false;   /* 防连点：多个任务同时 snapshot/save 会互相覆盖 */
+
 static void hito_task(void *arg)
 {
     (void) arg;
 
-    char sentence[64];
+    char sentence[96];
     if (!hitokoto_fetch(sentence, sizeof(sentence))) {
-        printf("@{\"ok\":false,\"err\":\"net\"}\n");
-        fflush(stdout);
+        s_hito_busy = false;
+        bg_reply("@{\"ok\":false,\"err\":\"net\"}\n");
         vTaskDelete(NULL);
         return;
     }
 
     app_settings_t cfg;
     config_store_snapshot(&cfg);
-    strlcpy(cfg.esl_text, sentence, sizeof(cfg.esl_text));
+    strlcpy(cfg.esl_text_long, sentence, sizeof(cfg.esl_text_long));
+    cfg.esl_text_long_valid = 1;
     if (config_store_save(&cfg) != ESP_OK) {
-        printf("@{\"ok\":false,\"err\":\"nvs\"}\n");
-        fflush(stdout);
+        s_hito_busy = false;
+        bg_reply("@{\"ok\":false,\"err\":\"nvs\"}\n");
         vTaskDelete(NULL);
         return;
     }
-    esl_ble_set_ui(cfg.esl_layout, config_esl_opts(&cfg), cfg.esl_text);
+    esl_ble_set_ui(cfg.esl_layout, config_esl_opts(&cfg), cfg.esl_text_long);
     app_state_request(APP_ACT_REDRAW);
 
     cJSON *r = cJSON_CreateObject();
@@ -637,13 +726,24 @@ static void hito_task(void *arg)
         cJSON_AddStringToObject(r, "hitokoto", sentence);
         char *s = cJSON_PrintUnformatted(r);
         if (s) {
-            printf("@%s\n", s);
+            bg_reply("@%s\n", s);
             cJSON_free(s);
         }
         cJSON_Delete(r);
     }
-    fflush(stdout);
+    s_hito_busy = false;
     vTaskDelete(NULL);
+}
+
+/* 命令字匹配：命令名后面必须是结束符或空格，
+   否则 GETX/SPLASHY/BOOTHINT5 会被当成 GET/SPLASH/BOOTHINT 误触发。 */
+static bool cmd_is(const char *line, const char *cmd)
+{
+    size_t n = strlen(cmd);
+    if (strncmp(line, cmd, n) != 0) {
+        return false;
+    }
+    return line[n] == '\0' || line[n] == ' ';
 }
 
 static void cli_task(void *arg)
@@ -653,10 +753,52 @@ static void cli_task(void *arg)
 
     while (true) {
         if (fgets(line, sizeof(line), stdin) == NULL) {
+            /* feof 是粘滞标志：不清掉的话下一轮 fgets 立刻又返回 NULL，
+               cli_task 永久停摆，所有串口命令失效（断线重连后尤其容易触发）。 */
+            if (feof(stdin)) {
+                clearerr(stdin);
+            }
             vTaskDelay(pdMS_TO_TICKS(50));
             continue;
         }
         size_t n = strlen(line);
+        bool line_complete = (n > 0 && line[n - 1] == '\n');
+        /* USB CDC 是流式的：fgets 可能在 \n 到达前就返回（实测约 64~80 字节
+           一批），此时末尾不是换行，但并不是真的超长。继续把这一行剩下的
+           字节读进来拼上，直到遇到 \n 或缓冲满，才处理整行。
+           以前这里直接丢掉剩余并回 too_long，导致长中文 SET（esl_text 等）
+           在串口下必然失败——网页 Web Serial 也走同一条路径。
+           注意不要加 !feof(stdin) 条件：EOF 粘滞时会跳过拼接。 */
+        while (n > 0 && line[n - 1] != '\n' && n < sizeof(line) - 1) {
+            int ch = fgetc(stdin);
+            if (ch == EOF) {
+                clearerr(stdin);   /* 清掉粘滞 EOF，避免后续命令全废 */
+                break;
+            }
+            if (ch == '\n') {
+                line[n++] = '\n';
+                line[n] = '\0';
+                line_complete = true;
+                break;
+            }
+            line[n++] = (char) ch;
+            line[n] = '\0';
+        }
+        if (!line_complete) {
+            /* 行没收到结尾换行（连接断开/客户端只发了一半）：丢弃这半行，
+               否则会把残留字节当命令执行，或拼上下一条命令。 */
+            continue;
+        }
+        if (n >= sizeof(line) - 1 && line[n - 1] != '\n') {
+            /* 真的超过缓冲：丢掉这一行剩下的，回错 */
+            int ch;
+            while ((ch = fgetc(stdin)) != '\n' && ch != EOF) {
+                /* 丢弃 */
+            }
+            clearerr(stdin);
+            reply_err("too_long");
+            continue;
+        }
         while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) {
             line[--n] = '\0';
         }
@@ -664,7 +806,7 @@ static void cli_task(void *arg)
             continue;
         }
 
-        if (strncmp(line, "GET", 3) == 0) {
+        if (cmd_is(line, "GET")) {
             send_status();
         } else if (strncmp(line, "SET ", 4) == 0) {
             do_set(line + 4);
@@ -674,7 +816,7 @@ static void cli_task(void *arg)
         } else if (strncmp(line, "MODE ", 5) == 0) {
             ui_timer_mode(atoi(line + 5));   /* 0=倒计时 1=秒表 */
             reply_ok();
-        } else if (strncmp(line, "SPLASH", 6) == 0) {
+        } else if (cmd_is(line, "SPLASH")) {
             ui_show_logo(!(strlen(line) > 7 && line[7] == '0'));
             reply_ok();
         } else if (strcmp(line, "TASKS") == 0) {
@@ -697,9 +839,12 @@ static void cli_task(void *arg)
         } else if (strcmp(line, "WXREFRESH") == 0) {
             time_weather_force_refresh();
             reply_ok();
+        } else if (strcmp(line, "LOGC") == 0) {
+            logring_clear();
+            reply_ok();
         } else if (strncmp(line, "LOG", 3) == 0 &&
                    (line[3] == '\0' || line[3] == ' ')) {
-            if (line[3] == 'C' || (line[3] == ' ' && line[4] == 'C')) {
+            if (line[3] == ' ' && line[4] == 'C') {
                 logring_clear();
                 reply_ok();
             } else {
@@ -719,7 +864,7 @@ static void cli_task(void *arg)
                 }
                 if (buf == NULL) {
                     reply_err("oom");
-                    break;
+                    continue;   /* 不能 break：会跳出 while(true) 让任务返回 → panic */
                 }
                 size_t len = logring_tail(buf, 24 * 1024, n);
                 printf("@{\"ok\":true,\"lines\":%d,\"bytes\":%u,\"dropped\":%u}\n",
@@ -747,7 +892,7 @@ static void cli_task(void *arg)
             }
             if (fbuf == NULL) {
                 reply_err("oom");
-                break;
+                continue;   /* 不能 break：任务返回会 panic */
             }
             size_t len = flog_tail(fbuf, 3400 * 1024, n);
             printf("@{\"ok\":true,\"src\":\"flash\",\"lines\":%d,\"bytes\":%u}\n",
@@ -810,9 +955,6 @@ static void cli_task(void *arg)
                    (int) smp[4], (int) smp[5], (int) smp[6], (int) smp[7]);
                 fflush(stdout);
             }
-        } else if (strcmp(line, "DNS") == 0) {
-            wifi_sta_dump_dns();
-            reply_ok();
         } else if (strcmp(line, "WX") == 0) {
             /* 手动更新天气（和信息页长按 BOOT 同一个入口） */
             time_weather_force_refresh();
@@ -824,7 +966,7 @@ static void cli_task(void *arg)
             if (pe != ESP_OK) {
                 reply_err(esp_err_to_name(pe));
                 fflush(stdout);
-                break;
+                continue;   /* 不能 break：任务返回会 panic */
             }
             esl_ble_draw_test_pattern();
             esp_err_t e = esl_ble_push_manual(true);   /* 手动推：绕过网络门 */
@@ -833,7 +975,7 @@ static void cli_task(void *arg)
             } else {
                 reply_err(esp_err_to_name(e));
             }
-        } else if (strncmp(line, "BOOTHINT", 8) == 0) {
+        } else if (cmd_is(line, "BOOTHINT")) {
             /* BOOTHINT 1=连接中 2=认证中 3=已认证 4=未完成；不带参数=1 */
             int n = (line[8] == ' ') ? atoi(line + 9) : 1;
             if (s_hint_guard == NULL) {
@@ -881,7 +1023,7 @@ static void cli_task(void *arg)
                 reply_err("busy");
             }
             fflush(stdout);
-        } else if (strncmp(line, "EPDCACHE", 8) == 0) {
+        } else if (cmd_is(line, "EPDCACHE")) {
             /* EPDCACHE 查看缓存；EPDCACHE RESET 作废缓存 */
             bool reset = (strstr(line, "RESET") != NULL);
             int built = 0;
@@ -947,8 +1089,14 @@ static void cli_task(void *arg)
             fflush(stdout);
         } else if (strcmp(line, "HITO") == 0) {
             /* 联网拉一句「一言」：HTTP 吃栈，丢后台任务 */
-            if (xTaskCreate(hito_task, "hito", 8192, NULL, 4, NULL) != pdPASS) {
-                reply_err("no_mem");
+            if (s_hito_busy) {
+                reply_err("busy");
+            } else {
+                s_hito_busy = true;   /* 先置位，再建任务，避免任务先跑完把标志清掉 */
+                if (xTaskCreate(hito_task, "hito", 8192, NULL, 4, NULL) != pdPASS) {
+                    s_hito_busy = false;
+                    reply_err("no_mem");
+                }
             }
         } else if (strcmp(line, "ESLPREP") == 0) {
             /* 调试：直接画一张信息页进缓冲（不改状态、不推蓝牙） */
@@ -976,9 +1124,15 @@ static void cli_task(void *arg)
             }
         } else if (strcmp(line, "LOGOUT") == 0) {
             /* 门户 HTTP 请求很吃栈，不能在本任务里做（会把 usbcli 撑爆） */
-            if (xTaskCreate(logout_task, "logout", 12288, NULL, 4, NULL) != pdPASS) {
-                printf("{\"logout\":-1,\"msg\":\"no_mem\"}\n");
-                fflush(stdout);
+            if (s_logout_busy) {
+                reply_err("busy");
+            } else {
+                s_logout_busy = true;
+                if (xTaskCreate(logout_task, "logout", 12288, NULL, 4, NULL) != pdPASS) {
+                    s_logout_busy = false;
+                    printf("{\"logout\":-1,\"msg\":\"no_mem\"}\n");
+                    fflush(stdout);
+                }
             }
         } else if (strcmp(line, "NOISE") == 0) {
             ui_noise_test();
@@ -991,11 +1145,11 @@ static void cli_task(void *arg)
             const uint16_t *fb = bsp_display_framebuffer();
             if (fb == NULL) {
                 reply_err("nofb");
-                break;
+                continue;   /* 不能 break：任务返回会 panic */
             }
             if (s_shot_busy) {
                 reply_err("busy");
-                break;
+                continue;   /* 不能 break：任务返回会 panic */
             }
             s_shot_busy = true;
             ui_freeze(true);
@@ -1070,11 +1224,11 @@ static void cli_task(void *arg)
             size_t total = (size_t) atoi(line + 4);
             if (total != BG_BYTES) {
                 reply_err("len");
-                break;
+                continue;   /* 不能 break：任务返回会 panic */
             }
             if (bg_upload_begin() != ESP_OK) {
                 reply_err("erase");
-                break;
+                continue;   /* 不能 break：任务返回会 panic */
             }
             uint8_t buf[512];
             size_t off = 0;
@@ -1090,13 +1244,20 @@ static void cli_task(void *arg)
                 if (got == 0) {
                     break;                  /* 对端没了/超时，交给 finish 报错 */
                 }
-                bg_upload_chunk(buf, got, off);
+                esp_err_t we = bg_upload_chunk(buf, got, off);
+                if (we != ESP_OK) {
+                    ESP_LOGE(TAG, "背景图写入失败（off=%u）: %s", (unsigned) off,
+                             esp_err_to_name(we));
+                    if (s_bg_guard) esp_timer_stop(s_bg_guard);
+                    goto bg_upload_done;   /* off 停在失败处，下面的 off<total 判定不会 finish */
+                }
                 off += got;
             }
             if (s_bg_guard) {
                 esp_timer_stop(s_bg_guard);
             }
-            esp_err_t e = bg_upload_finish(off);
+bg_upload_done:
+            esp_err_t e = (off < total) ? ESP_ERR_INVALID_SIZE : bg_upload_finish(off);
             if (e == ESP_OK) {
                 printf("@{\"ok\":true,\"off\":%u}\n", (unsigned) off);
                 app_state_request(APP_ACT_REDRAW);
@@ -1141,7 +1302,8 @@ static void cli_task(void *arg)
         } else if (strcmp(line, "PING") == 0) {
             reply_ok();
         } else if (strcmp(line, "RECONNECT") == 0) {
-            app_state_request(APP_ACT_RECONNECT);
+            /* 用户主动要求：即使当前连着也要断开重连 */
+            app_state_request(APP_ACT_WIFI_FORCE);
             reply_ok();
         } else if (strcmp(line, "REBOOT") == 0) {
             reply_ok();

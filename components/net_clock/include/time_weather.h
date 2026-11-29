@@ -10,6 +10,7 @@
 #define _TIME_WEATHER_H_
 
 #include <stdbool.h>
+#include <stdint.h>
 
 typedef struct {
     /* 时间 */
@@ -58,6 +59,21 @@ void time_weather_start(const char *lat, const char *lon, const char *city);
 
 /** 取快照 */
 void time_weather_get(time_weather_t *out);
+
+/**
+ * 系统时间是不是 SNTP 真正对过的精确时间。
+ * false = 时间来自 NVS 历史兜底（年份对、能认证，但时分秒可能差几小时）。
+ * 夜间关 WiFi / 极简时钟这类依赖"当前几点"的省电逻辑，必须等它变 true 再执行，
+ * 否则估计时间落在夜里会误关 WiFi 几个小时，错过认证窗口。
+ */
+bool time_weather_is_exact(void);
+
+/**
+ * 天气成功拉取的次数。每次 fetch_weather 成功 +1。
+ * 消费者（墨水屏推送）记住上次的计数，发现变大就重绘价签——
+ * 解决"天气晚于每日推送到达，价签永久停在暂无天气"的问题。
+ */
+uint32_t time_weather_update_count(void);
 
 /** WMO 天气代码 → 中文描述（信息页预报行要用） */
 const char *time_weather_wmo_text(int code);

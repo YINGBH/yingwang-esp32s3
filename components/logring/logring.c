@@ -28,14 +28,11 @@ static void ring_put(const char *p, size_t n)
         p += n - RING_CAP;
         n = RING_CAP;
     }
+    /* 临界区里只做“预占空间”：原子地推进写指针并更新计数。
+       真正的 memcpy 放到锁外，避免关中断做最长 64KB 的拷贝（BUG-48）。
+       各生产者在锁内拿到的 head 互不相同，写入区间天然不重叠。 */
     portENTER_CRITICAL(&s_lock);
-    size_t first = RING_CAP - s_head;
-    if (n <= first) {
-        memcpy(s_buf + s_head, p, n);
-    } else {
-        memcpy(s_buf + s_head, p, first);
-        memcpy(s_buf, p + first, n - first);
-    }
+    size_t head = s_head;
     s_head = (s_head + n) % RING_CAP;
     if (s_used + n > RING_CAP) {
         s_dropped += (s_used + n - RING_CAP);
@@ -44,6 +41,14 @@ static void ring_put(const char *p, size_t n)
         s_used += n;
     }
     portEXIT_CRITICAL(&s_lock);
+
+    size_t first = RING_CAP - head;
+    if (n <= first) {
+        memcpy(s_buf + head, p, n);
+    } else {
+        memcpy(s_buf + head, p, first);
+        memcpy(s_buf, p + first, n - first);
+    }
 }
 
 static int log_hook(const char *fmt, va_list ap)
@@ -115,22 +120,33 @@ size_t logring_tail(char *dst, size_t dst_size, int n)
 
     /* 先把整个环按时间顺序拷到临时区（用调用方的 dst 反过来做不划算，
        这里分配一次临时缓冲；64KB 的拷贝在串口命令里不算什么） */
-    char *tmp = heap_caps_malloc(s_used + 1, MALLOC_CAP_8BIT);
+    /* 固定按环容量分配：s_used 恒 <= RING_CAP，这样即使 malloc 与拷贝之间
+       有新日志写入使 s_used 增长，也不会因分配过小而堆溢出（BUG-01）。
+       优先用 PSRAM，避免瞬间吃掉一大块内部 RAM 加剧碎片。 */
+    char *tmp = heap_caps_malloc(RING_CAP + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (tmp == NULL) {
+        tmp = heap_caps_malloc(RING_CAP + 1, MALLOC_CAP_8BIT);
+    }
     if (tmp == NULL) {
         dst[0] = '\0';
         return 0;
     }
+
+    /* 临界区里只取快照，最长 64KB 的 memcpy 放到锁外，避免长时间关中断。
+       快照后写指针只会前进，最坏结果是少几行/看到半行日志，不会越界。 */
     portENTER_CRITICAL(&s_lock);
-    size_t start = (s_head + RING_CAP - s_used) % RING_CAP;
+    size_t used = s_used;
+    size_t head = s_head;
+    portEXIT_CRITICAL(&s_lock);
+
+    size_t start = (head + RING_CAP - used) % RING_CAP;
     size_t first = RING_CAP - start;
-    if (s_used <= first) {
-        memcpy(tmp, s_buf + start, s_used);
+    if (used <= first) {
+        memcpy(tmp, s_buf + start, used);
     } else {
         memcpy(tmp, s_buf + start, first);
-        memcpy(tmp + first, s_buf, s_used - first);
+        memcpy(tmp + first, s_buf, used - first);
     }
-    size_t used = s_used;
-    portEXIT_CRITICAL(&s_lock);
     tmp[used] = '\0';
 
     /* 从尾部往前数 n 个 '\n'，找到起点 */
@@ -148,8 +164,31 @@ size_t logring_tail(char *dst, size_t dst_size, int n)
     }
     size_t len = used - i;
     if (len >= dst_size) {
-        len = dst_size - 1;
-        i = used - len;
+        /* dst 放不下：别从中间硬截，否则会切断 UTF-8、或者从半行开始（BUG-49）。
+           从至少要丢掉的字节数往后找下一个换行，对齐到完整的一行再输出。 */
+        size_t max = dst_size - 1;
+        size_t j = i + (len - max);       /* 至少要丢掉这么些字节 */
+        size_t nl = j;
+        while (nl < used && tmp[nl] != '\n') {
+            nl++;
+        }
+        if (nl < used) {
+            j = nl + 1;                   /* 跳过这个换行，从下一整行开始 */
+        }
+        /* 再丢掉开头可能残留的 UTF-8 续字节（0x80~0xBF），避免半个汉字开头 */
+        while (j < used && ((unsigned char) tmp[j] & 0xC0) == 0x80) {
+            j++;
+        }
+        len = used - j;
+        if (len > max) {
+            /* 单行比 dst 还长：只能硬截，但也回退到完整的 UTF-8 字符边界 */
+            len = max;
+            while (len > 0 && j + len < used &&
+                   ((unsigned char) tmp[j + len] & 0xC0) == 0x80) {
+                len--;
+            }
+        }
+        i = j;
     }
     memcpy(dst, tmp + i, len);
     dst[len] = '\0';

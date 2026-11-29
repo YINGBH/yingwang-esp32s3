@@ -1,9 +1,9 @@
 @echo off
 setlocal
-rem Ó±Íø ESP32-S3 ÉÕÂ¼£º¹Ì¼þ + ÑéÖ¤ÂëÄ£ÐÍ
-rem ÓÃ·¨£ºÉÕÂ¼.bat COM5
-rem Ç°Ìá£º×°ºÃ ESP-IDF v5.5.x£¬²¢ÔÚµ±Ç° shell Àï export ¹ý»·¾³
-rem ÌáÊ¾ÐÅÏ¢¹ÊÒâÓÃ ASCII£ºcmd µÄ´úÂëÒ³Òò»úÆ÷¶øÒì£¬ÖÐÎÄ echo ÈÝÒ×±äÂÒÂë
+rem Ó±ï¿½ï¿½ ESP32-S3 ï¿½ï¿½Â¼ï¿½ï¿½ï¿½Ì¼ï¿½ + ï¿½ï¿½Ö¤ï¿½ï¿½Ä£ï¿½ï¿½
+rem ï¿½Ã·ï¿½ï¿½ï¿½ï¿½ï¿½Â¼.bat COM5
+rem Ç°ï¿½á£º×°ï¿½ï¿½ ESP-IDF v5.5.xï¿½ï¿½ï¿½ï¿½ï¿½Úµï¿½Ç° shell ï¿½ï¿½ export ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½
+rem ï¿½ï¿½Ê¾ï¿½ï¿½Ï¢ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ ASCIIï¿½ï¿½cmd ï¿½Ä´ï¿½ï¿½ï¿½Ò³ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ì£¬ï¿½ï¿½ï¿½ï¿½ echo ï¿½ï¿½ï¿½×±ï¿½ï¿½ï¿½ï¿½ï¿½
 set PORT=%1
 if "%PORT%"=="" set PORT=COM5
 
@@ -22,7 +22,10 @@ echo.
 echo   Done. Monitor with:  idf.py -p %PORT% monitor
 echo   Notes:
 echo     - step 2 only needed when model_q.bin changes
-echo     - later updates can use OTA in the USB web tool
+echo     - LATER UPDATES: use this script (idf.py flash), NOT full.bin!
+echo       full.bin writes 0x0..0xC6D890 and ERASES the NVS partition at
+echo       0x9000 -> loses WiFi password / portal account / theme settings.
+echo       full.bin is ONLY for a brand-new board or a deliberate full wipe.
 echo     - flash fails / timeout = board not in download mode:
 echo       hold BOOT and tap RST
 exit /b 0

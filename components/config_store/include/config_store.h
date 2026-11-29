@@ -86,6 +86,32 @@ typedef struct {
     uint16_t probe_sec;       /* 电池供电时的探测间隔（秒），0 = 默认 120 */
     uint8_t  probe_plugged;   /* 1 = 插电时也用 probe_sec（默认 0：插电用 15 秒） */
     uint8_t  esl_opts_valid;  /* 1 = esl_opts 是用户显式设的（含 0=全关）；0 = 老配置，0 按全开兼容 */
+
+    /* ── 夜间极简省电（和 22:00~06:00 关 WiFi 同时生效）──────
+       night_lite      : 1 = 背光 10、只显示 HH:MM、分钟级刷新
+       night_lite_valid: 0 = 老配置，按 1（开启）兼容；1 = 用户显式设过（含 0）
+       仍然放在末尾：插到上面会让旧 blob 偏移错位（踩过）。 */
+    uint8_t  night_lite;
+    uint8_t  night_lite_valid;
+
+    /* ── 每日一言（末位追加；插到中间会让旧 blob 偏移错位，踩过）──
+       daily_hito      : 1 = 每天首次联网自动拉一句一言换掉 esl_text
+       daily_hito_valid: 0 = 老配置，按 1（开启）兼容；1 = 用户显式设过（含 0） */
+    uint8_t  daily_hito;
+    uint8_t  daily_hito_valid;
+
+    /* ── 长自定义文字（末位追加；插到中间会让旧 blob 偏移错位，踩过）──
+       esl_text_long 存超过旧 esl_text[48] 容量的长句子（如最长一言 21 字/63 字节）。
+       旧配置 blob 没有这个字段，读出来全 0 → config_esl_text() 回退到 esl_text。
+       esl_text_long_valid: 1 = 用过长字段（哪怕清空）；0 = 老配置，用 esl_text。 */
+    char     esl_text_long[96];
+    uint8_t  esl_text_long_valid;
+
+    /* ── 已废弃：股票功能已移除，这两个字段仅为保持 NVS blob 布局而保留 ──
+       直接删除会让结构体变短，NVS 里旧 blob 的长度对不上，magic 校验失败会
+       连 WiFi / 账号一起丢配置。不要再读写它们。 */
+    char     stock_code[16];
+    uint8_t  stock_code_valid;
 } app_settings_t;
 
 /**
@@ -94,6 +120,28 @@ typedef struct {
  *   - 老配置（未设过）→ 0 视作全开 0x0F
  */
 uint8_t config_esl_opts(const app_settings_t *c);
+
+/**
+ * 夜间极简省电模式的生效值：
+ *   - 用户显式设过（含 0）→ 原样返回
+ *   - 老配置（未设过）→ 按开启（1）处理
+ */
+uint8_t config_night_lite(const app_settings_t *c);
+
+/**
+ * 每日一言的生效值：
+ *   - 用户显式设过（含 0）→ 原样返回
+ *   - 老配置（未设过）→ 按开启（1）处理
+ */
+uint8_t config_daily_hito(const app_settings_t *c);
+
+/**
+ * 价签自定义文字的生效值（长句支持）：
+ *   - 新配置用了 esl_text_long → 返回它
+ *   - 老配置（没用过长字段）→ 返回 esl_text
+ * 两种情况下都保证是 NUL 结尾的合法 UTF-8。
+ */
+const char *config_esl_text(const app_settings_t *c);
 
 /**
  * 初始化并加载配置。

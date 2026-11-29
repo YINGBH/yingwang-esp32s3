@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <time.h>
 #include <stdint.h>
+#include <sys/time.h>   /* settimeofday / struct timeval：对时失败时用 NVS 兜底 */
 
 #include "cJSON.h"
 #include "esp_crt_bundle.h"
@@ -17,6 +18,7 @@
 #include "esp_sntp.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 
 #include "netmon.h"
 
@@ -39,6 +41,11 @@ static int s_fail_streak = 0;
 static volatile int  s_manual_state = 0;   /* 0=无 1=进行中 2=成功 3=失败 */
 static volatile int64_t s_manual_ms = 0;
 static volatile uint32_t s_last_ok_epoch = 0;
+/* 时间是否由 SNTP 精确对过。NVS 兜底恢复的时间只保证"年份有效"，
+   时分秒可能差几小时，夜间省电必须等精确时间才敢关 WiFi。 */
+static volatile bool s_time_exact = false;
+/* 天气成功拉取次数，供墨水屏等消费者感知"数据变新了" */
+static volatile uint32_t s_update_count = 0;
 
 /* WMO 天气代码 -> 中文。字库会自动收录这里出现的汉字 */
 const char *time_weather_wmo_text(int code)
@@ -111,9 +118,15 @@ static bool fetch_weather(void)
         return false;
     }
 
-    size_t free_int = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
-    if (free_int < 40000) {
-        ESP_LOGW(TAG, "内存紧张（%uK），这次先不拉天气", (unsigned) (free_int / 1024));
+/* TLS 握手要的是"连续"内存，不是总空闲。
+   真机实测：空闲 66K 但最大块只剩 31K 时握手必 EAGAIN。
+   看门狗/ESL 推送都已经改用 largest_free_block，这里不能再落后。 */
+#define TLS_MIN_CONTIG 35000   /* 低于此值不发 HTTPS/HTTP TLS 握手 */
+
+    size_t block_int = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+    if (block_int < TLS_MIN_CONTIG) {
+        ESP_LOGW(TAG, "内存碎片（最大连续块 %uK < %uK），这次先不拉天气",
+                 (unsigned) (block_int / 1024), (unsigned) (TLS_MIN_CONTIG / 1024));
         return false;
     }
 
@@ -133,7 +146,7 @@ static bool fetch_weather(void)
         .url = url,
         .event_handler = http_event,
         .user_data = resp,
-        .timeout_ms = 8000,   /* 8 秒偶尔不够（EAGAIN），放宽到 15 秒 */
+        .timeout_ms = 15000,  /* 8 秒偶尔不够（EAGAIN），放宽到 15 秒 */
         /* 同一主机连续请求复用连接，少做一次 TLS 握手 */
         .keep_alive_enable = true,
         .keep_alive_idle = 10,
@@ -233,8 +246,7 @@ static bool fetch_weather(void)
 /* 空气质量（Open-Meteo 另一个域名） */
 static bool fetch_air(void)
 {
-    size_t free_int = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
-    if (free_int < 60000) {
+    if (heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < TLS_MIN_CONTIG) {
         return false;
     }
     static char resp[1024];
@@ -251,7 +263,7 @@ static bool fetch_air(void)
         .url = url,
         .event_handler = air_event,
         .user_data = resp,
-        .timeout_ms = 8000,   /* 8 秒偶尔不够（EAGAIN），放宽到 15 秒 */
+        .timeout_ms = 15000,  /* 8 秒偶尔不够（EAGAIN），放宽到 15 秒 */
         /* 同一主机连续请求复用连接，少做一次 TLS 握手 */
         .keep_alive_enable = true,
         .keep_alive_idle = 10,
@@ -294,11 +306,22 @@ static bool fetch_air(void)
 
 /* ---------------------------------------------------------------- 时间 */
 
+/* SNTP 真正对上时回调：把精确标志置回去。
+   兜底时间下这个标志是 false（夜间省电不启用），认证成功、DNS 恢复后
+   SNTP 会自动校正系统时间，这里据此重新允许按精确时间做夜间判断。 */
+static void sntp_sync_cb(struct timeval *tv)
+{
+    (void) tv;
+    s_time_exact = true;
+    s_tw.time_valid = true;
+    ESP_LOGI(TAG, "SNTP 校正完成，时间恢复精确");
+}
+
 static void sync_time(void)
 {
     esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
     esp_sntp_setservername(0, "ntp.aliyun.com");
-    esp_sntp_set_time_sync_notification_cb(NULL);
+    esp_sntp_set_time_sync_notification_cb(sntp_sync_cb);
     esp_sntp_init();
 
     for (int i = 0; i < 30; i++) {
@@ -308,6 +331,7 @@ static void sync_time(void)
         localtime_r(&now, &t);
         if (t.tm_year >= 120) {   /* 2020 年之后就算同步上了 */
             s_tw.time_valid = true;
+            s_time_exact = true;
             ESP_LOGI(TAG, "时间已同步: %04d-%02d-%02d %02d:%02d:%02d",
                      t.tm_year + 1900, t.tm_mon + 1, t.tm_mday,
                      t.tm_hour, t.tm_min, t.tm_sec);
@@ -315,7 +339,29 @@ static void sync_time(void)
         }
         vTaskDelay(pdMS_TO_TICKS(500));
     }
-    ESP_LOGW(TAG, "时间同步超时（可能还没联网）");
+
+    /* ---- 对时失败兜底（破解"认证死锁"）----
+       校园网未认证时 DNS 解析全失败（getaddrinfo=202），SNTP 域名对不了时；
+       而主力的每日登录又要先有时间才肯认证（tm_year>=120、tm_hour>=6）——
+       断电后 RTC 归零就卡成"没时间→不认证→没网→更没时间"的死循环。
+       NVS 的 wx_ts 是上次联网时的真实 epoch，拿它恢复一个近似时间：
+       误差是断电时长，但足够让 6 点判断和每日登录跑起来。
+       认证成功后 SNTP 会把时间校正回精确值。 */
+    if (s_last_ok_epoch > 1600000000UL) {
+        struct timeval tv = { .tv_sec = (time_t) s_last_ok_epoch, .tv_usec = 0 };
+        if (settimeofday(&tv, NULL) == 0) {
+            s_tw.time_valid = true;
+            time_t now = 0;
+            time(&now);
+            struct tm t;
+            localtime_r(&now, &t);
+            ESP_LOGW(TAG, "SNTP 不可用，用 NVS 上次联网时间兜底: %04d-%02d-%02d %02d:%02d"
+                     "（认证成功后会自动校正）",
+                     t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min);
+            return;
+        }
+    }
+    ESP_LOGW(TAG, "时间同步超时（可能还没联网），且没有可用的历史时间");
 }
 
 /* ---------------------------------------------------------------- 任务 */
@@ -333,9 +379,16 @@ static void weather_save_nvs(void)
     /* desc 是 const char* 指针，绝不能存进 NVS（重启后指向垃圾） */
     time_weather_t tmp = s_tw;
     tmp.desc = NULL;
-    nvs_set_blob(h, WX_KEY, &tmp, sizeof(tmp));
-    /* 记下这份数据是什么时候拉的：重启后也能算出"更新于 N 小时前" */
-    nvs_set_u32(h, "wx_ts", (uint32_t) (s_last_ok_epoch ? s_last_ok_epoch : time(NULL)));
+    esp_err_t e1 = nvs_set_blob(h, WX_KEY, &tmp, sizeof(tmp));
+    /* 记下这份数据是什么时候拉的：重启后也能算出"更新于 N 小时前"。
+       wx_ts 是掉电后 sync_time() 的近似时间兜底来源，必须 commit 落盘，
+       否则掉电后读不到时间戳 → 没时间→不认证→没网→更没时间的死锁复现。 */
+    esp_err_t e2 = nvs_set_u32(h, "wx_ts", (uint32_t) (s_last_ok_epoch ? s_last_ok_epoch : time(NULL)));
+    esp_err_t e3 = nvs_commit(h);
+    if (e1 != ESP_OK || e2 != ESP_OK || e3 != ESP_OK) {
+        ESP_LOGW(TAG, "天气 NVS 保存失败: blob=%s ts=%s commit=%s",
+                 esp_err_to_name(e1), esp_err_to_name(e2), esp_err_to_name(e3));
+    }
     nvs_close(h);
 }
 
@@ -365,23 +418,36 @@ static void weather_load_nvs(void)
 }
 
 /* 全局 TLS 串行锁：天气、空气质量、日历不要同时握手
-   （每次 TLS 峰值要 30KB 连续内部 RAM，两个一起来就会失败） */
+   （每次 TLS 峰值要 30KB 连续内部 RAM，两个一起来就会失败）
+   惰性创建必须放在临界区里：clock_task 和 cal_refresh_task 开机约 20 秒时
+   可能同时首次进入，各自 new 一把锁会导致两把锁并存、TLS 反而并发。 */
 static SemaphoreHandle_t s_tls_mutex = NULL;
+static StaticSemaphore_t s_tls_mutex_buf;
+static portMUX_TYPE s_tls_init_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static SemaphoreHandle_t tls_mutex_get(void)
+{
+    portENTER_CRITICAL(&s_tls_init_mux);
+    if (s_tls_mutex == NULL) {
+        s_tls_mutex = xSemaphoreCreateMutexStatic(&s_tls_mutex_buf);
+    }
+    portEXIT_CRITICAL(&s_tls_init_mux);
+    return s_tls_mutex;
+}
 
 void time_weather_tls_lock(void)
 {
-    if (s_tls_mutex == NULL) {
-        s_tls_mutex = xSemaphoreCreateMutex();
-    }
-    if (s_tls_mutex) {
-        xSemaphoreTake(s_tls_mutex, portMAX_DELAY);
+    SemaphoreHandle_t m = tls_mutex_get();
+    if (m) {
+        xSemaphoreTake(m, portMAX_DELAY);
     }
 }
 
 void time_weather_tls_unlock(void)
 {
-    if (s_tls_mutex) {
-        xSemaphoreGive(s_tls_mutex);
+    SemaphoreHandle_t m = tls_mutex_get();
+    if (m) {
+        xSemaphoreGive(m);
     }
 }
 
@@ -490,6 +556,7 @@ static void clock_task(void *arg)
                 s_fail_streak = 0;
                 s_tw.last_update_s = 0;
                 weather_save_nvs();
+                s_update_count++;
                 ESP_LOGI(TAG, "天气已全量更新（%04d-%02d-%02d %02d:%02d）",
                          t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min);
             } else {
@@ -534,6 +601,16 @@ void time_weather_get(time_weather_t *out)
 {
     if (out == NULL) return;
     *out = s_tw;
+}
+
+bool time_weather_is_exact(void)
+{
+    return s_time_exact;
+}
+
+uint32_t time_weather_update_count(void)
+{
+    return s_update_count;
 }
 
 /* 手动强制刷新：不管现在几点、有没有数据，都立刻拉一次全量数据 */

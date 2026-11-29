@@ -46,7 +46,9 @@ static uint8_t vendor_of_adv(const uint8_t *ad, int n, uint8_t *conf,
 
     for (int i = 0; i + 1 < n;) {
         uint8_t len = ad[i];
-        if (len == 0 || i + len > n) {
+        /* 一条 AD 结构占 1(长度字节)+len(类型+数据)，最后一个字节下标是 i+len；
+           必须 i+len < n，否则 ad[i+3] 等读取会越界（BUG-04）。 */
+        if (len == 0 || i + 1 + len > n) {
             break;
         }
         uint8_t type = ad[i + 1];
@@ -117,7 +119,7 @@ static void adv_name(const uint8_t *ad, int n, char *out, size_t cap)
     out[0] = '\0';
     for (int i = 0; i + 1 < n;) {
         uint8_t len = ad[i];
-        if (len == 0 || i + len > n) {
+        if (len == 0 || i + 1 + len > n) {
             break;
         }
         if ((ad[i + 1] == 0x08 || ad[i + 1] == 0x09) && len >= 2) {
@@ -157,7 +159,7 @@ static int adv_hostname(const uint8_t *ad, int n, char *out, size_t cap)
     out[0] = '\0';
     for (int i = 0; i + 1 < n;) {
         uint8_t len = ad[i];
-        if (len == 0 || i + len > n) {
+        if (len == 0 || i + 1 + len > n) {
             break;
         }
         const uint8_t *d = ad + i + 2;
@@ -260,7 +262,7 @@ static uint8_t refine_class(uint8_t vendor, uint8_t cls, const uint8_t *ad, int 
     if (vendor == TRK_APPLE_OFB) {
         for (int i = 0; i + 1 < n;) {
             uint8_t len = ad[i];
-            if (len == 0 || i + len > n) {
+            if (len == 0 || i + 1 + len > n) {
                 break;
             }
             if (ad[i + 1] == 0xFF && len >= 5 && ad[i + 2] == 0x4C && ad[i + 3] == 0x00) {

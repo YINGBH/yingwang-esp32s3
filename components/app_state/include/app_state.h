@@ -30,6 +30,10 @@ enum {
     APP_ACT_RECONNECT = 1 << 1,   /* 断开重连 WiFi（配置改过时用） */
     APP_ACT_REBOOT    = 1 << 2,   /* 重启板子 */
     APP_ACT_REDRAW    = 1 << 3,   /* 立刻重画屏幕（换了背景图之后用） */
+    /* 用户显式点了「重连 WiFi」：即使当前连着也要断开重连。
+       不能和 APP_ACT_RECONNECT 合并——那个是"配置改过"，凭据没变时
+       会被 reload 的去抖挡掉（表现为点了没反应）。 */
+    APP_ACT_WIFI_FORCE = 1 << 4,
 };
 
 void app_state_init(void);
