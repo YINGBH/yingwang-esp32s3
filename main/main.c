@@ -1178,53 +1178,99 @@ static const char *stats_title(int score)
 /* 统计页：今天 / 本周 / 连续成功 / 最近几天明细
    240px 宽只放得下约 20 个 ASCII：长行必须拆，否则右边被切掉（踩过） */
 
-/* 天气页：当前天气 + 未来 3 天预报（数据来自 time_weather / open-meteo） */
+static void draw_weather_icon(int ox, int oy, int code, const uint16_t *bg_pixels);
+
+static uint16_t wx_lerp(uint16_t a, uint16_t b, int t)
+{
+    int ar = (a >> 11) & 0x1F, ag = (a >> 5) & 0x3F, ab = a & 0x1F;
+    int br = (b >> 11) & 0x1F, bg = (b >> 5) & 0x3F, bb = b & 0x1F;
+    int r = ar + (br - ar) * t / 255;
+    int g = ag + (bg - ag) * t / 255;
+    int bl = ab + (bb - ab) * t / 255;
+    return (uint16_t) ((r << 11) | (g << 5) | bl);
+}
+
+/* 天气页：天气色渐变背景 + 图标 + 当前/3 天预报（数据来自 time_weather） */
 static void render_weather(void)
 {
-    bsp_display_fill_rect(0, 24, 240, 216, TH_BG);
     time_weather_t tw;
     time_weather_get(&tw);
 
+    int code = tw.weather_valid ? tw.code
+             : (tw.daily_valid ? tw.fc[0].code : -1);
+    /* 背景：按天气选顶部、底部色，逐行渐变。
+       不按 tw.hour 判断昼夜：时区未设置时 hour 是 UTC，白天会被误判成夜间。 */
+    uint16_t top, bot;
+    if (code == 0 || code == 1)       { top = 0x2CBF; bot = 0x1A7F; }
+    else if (code == 3 || code == 45 || code == 48) { top = 0x4A69; bot = 0x2945; }
+    else if (code >= 71 && code <= 77) { top = 0x4A89; bot = 0x2965; }
+    else if (code >= 95)              { top = 0x39E7; bot = 0x18E3; }
+    else                              { top = 0x3186; bot = 0x2104; }
+
+    for (int y = 24; y < 240; y++) {
+        int t = (y - 24) * 255 / 215;
+        bsp_display_fill_rect(0, y, 240, 1, wx_lerp(top, bot, t));
+    }
+
+    const uint16_t WFG  = 0xFFFF;   /* 主文字：白 */
+    const uint16_t WFG2 = 0xC618;   /* 次文字：浅灰 */
+
     if (!tw.weather_valid && !tw.daily_valid) {
-        bsp_display_text_center(110, "暂无天气数据", TH_DIM, TH_BG, 2);
+        bsp_display_text_center(110, "暂无天气数据", WFG2, -1, 2);
         if (tw.fetching) {
-            bsp_display_text_center(140, "拉取中…", TH_DIM, TH_BG, 1);
+            bsp_display_text_center(140, "拉取中…", WFG2, -1, 1);
         }
         return;
     }
 
     char buf[64];
 
-    /* 当前天气 */
+    /* 左上：天气图标（复用时钟页的 24x24 图标；背景传渐变同色，避免黑块） */
+    if (code >= 0) {
+        uint16_t iconbg[24 * 24];
+        for (int yy = 0; yy < 24; yy++) {
+            int gy = 34 + yy;
+            int t = (gy - 24) * 255 / 215;
+            uint16_t c = wx_lerp(top, bot, t);
+            for (int xx = 0; xx < 24; xx++) {
+                iconbg[yy * 24 + xx] = c;
+            }
+        }
+        draw_weather_icon(16, 34, code, iconbg);
+    }
+
+    /* 右上：温度 + 描述 + 湿度 */
     if (tw.weather_valid) {
         snprintf(buf, sizeof(buf), "%dC", tw.temp_c);
-        bsp_display_text(8, 30, buf, TH_INFO, TH_BG, 3);
+        bsp_display_text(58, 34, buf, WFG, -1, 3);
         const char *d = (tw.desc && tw.desc[0]) ? tw.desc : time_weather_wmo_text(tw.code);
-        bsp_display_text(120, 40, d, TH_FG, TH_BG, 2);
+        bsp_display_text(140, 40, d, WFG, -1, 2);
         snprintf(buf, sizeof(buf), "湿度 %d%%", tw.humidity);
-        bsp_display_text(120, 66, buf, TH_DIM, TH_BG, 1);
+        bsp_display_text(140, 70, buf, WFG2, -1, 1);
+    } else if (tw.daily_valid) {
+        const char *d = tw.fc[0].desc[0] ? tw.fc[0].desc : time_weather_wmo_text(tw.fc[0].code);
+        bsp_display_text(58, 44, d, WFG, -1, 2);
     }
 
     /* 三天预报 */
     if (tw.daily_valid) {
         static const char *lbl[3] = { "今天", "明天", "后天" };
         for (int i = 0; i < 3; i++) {
-            int y = 96 + i * 34;
-            bsp_display_text(8, y, lbl[i], TH_ACCENT, TH_BG, 1);
+            int y = 100 + i * 30;
+            bsp_display_text(10, y, lbl[i], WFG2, -1, 1);
             const char *fd = tw.fc[i].desc[0] ? tw.fc[i].desc
                                               : time_weather_wmo_text(tw.fc[i].code);
-            bsp_display_text(52, y, fd, TH_FG, TH_BG, 1);
+            bsp_display_text(54, y, fd, WFG, -1, 1);
             snprintf(buf, sizeof(buf), "%d~%dC", tw.fc[i].tmin, tw.fc[i].tmax);
-            bsp_display_text(146, y, buf, TH_FG, TH_BG, 1);
+            bsp_display_text(150, y, buf, WFG, -1, 1);
         }
         snprintf(buf, sizeof(buf), "日出 %s  日落 %s", tw.sunrise, tw.sunset);
-        bsp_display_text(8, 206, buf, TH_DIM, TH_BG, 1);
+        bsp_display_text(10, 208, buf, WFG2, -1, 1);
     }
 
-    /* 空气质量 */
     if (tw.aqi_valid) {
         snprintf(buf, sizeof(buf), "空气 %s  AQI %d", tw.quality, tw.aqi);
-        bsp_display_text(8, 186, buf, TH_DIM, TH_BG, 1);
+        bsp_display_text(10, 190, buf, WFG2, -1, 1);
     }
 }
 

@@ -449,7 +449,7 @@ esp_err_t wifi_sta_reload(const char *ssid, const char *password)
  *   2. 发起 connect 后 15 秒内：正在关联，返回 BUSY 让调用方别插手；
  *   3. 20 秒内查过同一个 SSID：复用缓存，主循环每轮都扫会把关联踩死；
  *   4. 扫描失败：返回 UNKNOWN，**不能**当成"不在附近"（原来一律返回 -127，
- *      导致日志里出现"附近没有 HUAWEI YING"，1 秒后其实自己连上了）。
+ *      导致日志里出现"附近没有 HomeWiFi"，1 秒后其实自己连上了）。
  */
 int8_t wifi_sta_target_rssi(const char *ssid)
 {
