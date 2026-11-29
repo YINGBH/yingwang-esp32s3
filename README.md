@@ -9,7 +9,7 @@
 ![License](https://img.shields.io/badge/license-MIT-black)
 ![Build](https://img.shields.io/badge/build-v5.5.6%20%C2%B7%200%20warnings-success)
 
-[快速开始](#快速开始) · [文档](#文档) · [Star 趋势](#star-趋势) · [支持学校](#支持学校) · [目录](#目录) · [**交流群**](#交流群) · [许可](#许可与免责)
+[快速开始](#快速开始) · [文档](#文档) · [Star 趋势](#star-趋势) · [支持学校](#支持学校) · [目录](#目录) · [许可](#许可与免责)
 
 ![六个界面](docs/screen_preview.png)
 
@@ -145,7 +145,6 @@ python -m esptool --chip esp32s3 -p COM5 -b 921600 write_flash 0x0 yingwang-v2.2
 | [docs/学校名单.md](docs/学校名单.md) | 已验证的学校 / 运营商，以及新增一所学校的步骤 |
 | [发布说明.md](发布说明.md) | 这个发布版做过哪些处理和验证 |
 | [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) | 第三方组件与字体许可 |
-| [交流群](#交流群) | 请通过仓库 Issues 反馈 |
 
 ## 目录
 
@@ -203,12 +202,6 @@ SET portal_ssid=校园网-SSID
 > 这张图由仓库里的 `.github/workflows/star-history.yml` 每天自动更新
 > （`tools/star_history.py` 拉 GitHub stargazers 接口画 SVG），不依赖第三方图床。
 > 想看可交互版本：[star-history.com](https://star-history.com/#YINGBH/yingwang-esp32s3&Date)
-
-## 交流群
-
-| 项 | 内容 |
-|---|---|
-| 交流 | 请通过仓库 Issues 反馈 |
 
 ## 许可与免责
 
