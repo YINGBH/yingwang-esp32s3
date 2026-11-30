@@ -7,8 +7,9 @@ button{background:#2a6;border:0;color:#fff;cursor:pointer}
 button.warn{background:#a33}button.sec{background:#345}
 fieldset{margin:10px 0;border:1px solid #345;border-radius:10px;padding:8px}
 legend{opacity:.85;padding:0 6px}
-label{display:inline-block;width:96px;opacity:.85}
-.row{margin:2px 0}
+label{display:inline-block;opacity:.85;margin-right:4px}
+.row{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;margin:6px 0}
+input,select{max-width:100%}
 canvas{background:#000;image-rendering:pixelated;border-radius:6px}
 #st{padding:8px;background:#16202f;border-radius:8px;font-size:13px;line-height:1.5}
 #am,#om{font-size:12px;opacity:.85;margin-top:4px}
@@ -42,7 +43,7 @@ pre#logbox{max-height:260px;overflow:auto;background:#0b0f14;color:#c8d3e0;font:
 <button onclick=save()>保存界面</button></fieldset>
 
 <fieldset><legend>主题 / 装饰</legend>
-<div class=row><label>主题</label><input id=theme type=number min=0 max=9 style="width:80px">
+<div class=row><label>主题</label><select id=theme><option value=-1>自定义</option><option value=0>主题0</option><option value=1>主题1</option><option value=2>主题2</option><option value=3>主题3</option><option value=4>主题4</option><option value=5>主题5</option><option value=6>主题6</option><option value=7>主题7</option><option value=8>主题8</option><option value=9>主题9</option></select>
 <label style="width:auto;margin-left:8px">背景色</label><input id=theme_bg style="width:90px" placeholder="#0000">
 <label style="width:auto;margin-left:8px">强调色</label><input id=theme_accent style="width:90px" placeholder="#0000"></div>
 <div class=row><label>自动主题</label><select id=theme_auto><option value=0>关</option><option value=1>开</option></select>
@@ -62,11 +63,11 @@ pre#logbox{max-height:260px;overflow:auto;background:#0b0f14;color:#c8d3e0;font:
 <button onclick=save()>保存闹钟</button></fieldset>
 
 <fieldset><legend>墨水屏（价签）</legend>
-<div class=row><label>布局</label><input id=esl_layout type=number min=0 max=9 style="width:70px">
-<label style="width:auto;margin-left:8px">选项</label><input id=esl_opts type=number min=0 max=15 style="width:70px">
-<label style="width:auto;margin-left:8px">局部刷新</label><input id=esl_partial type=checkbox style="width:auto"></div>
+<div class=row><label>布局</label><select id=esl_layout><option value=0>标准（日历+天气）</option><option value=1>大字时间</option></select>
+<label style="width:auto;margin-left:10px">局部刷新</label><input id=esl_partial type=checkbox style="width:auto"></div>
+<div class=row><label>显示项</label><label style="width:auto"><input type=checkbox id=o0 style="width:auto"> 日历</label> <label style="width:auto"><input type=checkbox id=o1 style="width:auto"> 天气</label> <label style="width:auto"><input type=checkbox id=o2 style="width:auto"> 日出日落</label> <label style="width:auto"><input type=checkbox id=o3 style="width:auto"> 品牌版本</label></div>
 <div class=row><label>自定义文字</label><input id=esl_text style="width:60%"></div>
-<button onclick=save()>保存墨水屏设置</button> <button class=sec onclick=cmd('ESL')>立即推价签</button></fieldset>
+<button onclick=save()>保存墨水屏设置</button> <button class=sec onclick=cmd('ESL')>立即推价签</button> <button class=sec onclick=cmd('ESLTEST')>推测试卡</button></fieldset>
 
 <fieldset><legend>页面导航</legend>
 <div class=gr>
@@ -74,7 +75,7 @@ pre#logbox{max-height:260px;overflow:auto;background:#0b0f14;color:#c8d3e0;font:
 <button onclick=cmd('PAGE 12')>天气</button><button onclick=cmd('PAGE 14')>网页</button><button onclick=cmd('PAGE 13')>二维码</button><button onclick=cmd('PAGE 5')>系统</button>
 </div></fieldset>
 
-<fieldset><legend>截屏</legend><button onclick=shot()>抓当前画面</button>
+<fieldset><legend>截屏</legend><button onclick=shot()>抓当前画面</button><label style="width:auto;margin-left:12px"><input type=checkbox id=live style="width:auto" onchange=liveToggle()> 实时画面(1s)</label>
 <canvas id=cv width=240 height=240 style="width:240px;height:240px"></canvas></fieldset>
 
 <fieldset><legend>OTA 升级</legend><input type=file id=f accept=.bin><button onclick=ota()>上传升级</button><div id=om></div></fieldset>
@@ -92,22 +93,25 @@ pre#logbox{max-height:260px;overflow:auto;background:#0b0f14;color:#c8d3e0;font:
 const $=id=>document.getElementById(id);
 const pad=n=>String(n).padStart(2,'0');
 let cfg={};
-const FILL=['ssid','user','city','static_ip','wifi2','wifi3','lat','lon','brightness','rot','screen_off','charge_off','off_bright','theme','theme_bg','theme_accent','theme_auto','theme_day','theme_night','deco_border','deco_icon','deco_tag','bg_rotate','night_lite','daily_hito','esl_layout','esl_opts','esl_text'];
+const FILL=['ssid','user','city','static_ip','wifi2','wifi3','lat','lon','brightness','rot','screen_off','charge_off','off_bright','theme','theme_bg','theme_accent','theme_auto','theme_day','theme_night','deco_border','deco_icon','deco_tag','bg_rotate','night_lite','daily_hito','esl_layout','esl_text'];
 const PW=['wifi_pass','portal_pass'];           // 密码：留空则不改
 /* 课表已移除 */
 
-async function st(){
+async function st(fillForm=true){
   try{
     const j=await (await fetch('/api/state')).json();cfg=j.cfg||{};
     const wx=j.weather||{};
     $('st').textContent='v'+j.version+' · '+j.state+' · '+(j.ip||'未联网')+' · RSSI '+j.rssi+' · 内存 '+((j.heap/1024)|0)+'K · 运行 '+((j.uptime/60)|0)+'分'
       +' | 时间 '+(j.time||'--')+' | '+(wx.valid?(wx.desc+' '+wx.temp+'°C 湿'+wx.hum+'%'):'无天气')
       +' | 电量 '+(j.batt??'--')+'% '+(j.charging?'充电中':'');
-    for(const k of FILL)if($(k)&&document.activeElement!==$(k))$(k).value=cfg[k]??'';
-    if($('brightness')){$('brightness').value=cfg.brightness||0;$('bv').textContent=cfg.brightness||0;}
-    /* 课表/DDL 已移除 */
-    const al=j.alarms||[];for(let i=1;i<=4;i++)if($('alarm'+i)&&document.activeElement!==$('alarm'+i)){const a=al[i-1]||{};$('alarm'+i).value=pad(a.h||0)+':'+pad(a.m||0)+','+(a.mask||0)+','+(a.en?1:0);}
-    if($('esl_partial'))$('esl_partial').checked=!!(cfg.esl_partial);
+    if(fillForm){
+      for(const k of FILL)if($(k)&&document.activeElement!==$(k))$(k).value=cfg[k]??'';
+      if($('brightness')){$('brightness').value=cfg.brightness||0;$('bv').textContent=cfg.brightness||0;}
+      /* 课表/DDL 已移除 */
+      const al=j.alarms||[];for(let i=1;i<=4;i++)if($('alarm'+i)&&document.activeElement!==$('alarm'+i)){const a=al[i-1]||{};$('alarm'+i).value=pad(a.h||0)+':'+pad(a.m||0)+','+(a.mask||0)+','+(a.en?1:0);}
+      if($('esl_partial'))$('esl_partial').checked=!!(cfg.esl_partial);
+      const eo=cfg.esl_opts||0;['o0','o1','o2','o3'].forEach((id,bi)=>{if($(id))$(id).checked=!!(eo&(1<<bi));});
+    }
   }catch(e){$('st').textContent='连不上板子：'+e}
 }
 function collect(){
@@ -117,6 +121,7 @@ function collect(){
   /* 课表/DDL 已移除 */
   for(let i=1;i<=4;i++)if($('alarm'+i))b['alarm'+i]=$('alarm'+i).value;
   if($('esl_partial'))b['esl_partial']=$('esl_partial').checked?1:0;
+  let eo=0;for(let i=0;i<4;i++)if($('o'+i)&&$('o'+i).checked)eo|=(1<<i);b['esl_opts']=eo;
   return b;
 }
 async function save(){
@@ -129,6 +134,8 @@ async function shot(){
   for(let i=0;i<57600;i++){const v=buf[i*2]|(buf[i*2+1]<<8);img.data[i*4]=((v>>11)&31)*255/31;img.data[i*4+1]=((v>>5)&63)*255/63;img.data[i*4+2]=(v&31)*255/31;img.data[i*4+3]=255}
   ctx.putImageData(img,0,0);
 }
+let liveTimer=null;
+function liveToggle(){if($('live').checked){shot();liveTimer=setInterval(shot,1000);}else{clearInterval(liveTimer);liveTimer=null;}}
 async function ota(){const f=$('f').files[0];if(!f)return;if(!confirm('升级会重启板子，继续？'))return;
   $('om').textContent='上传中…';const r=await fetch('/api/ota',{method:'POST',body:f});$('om').textContent=await r.text();}
 async function cmd(c){const r=await fetch('/api/cmd',{method:'POST',body:c});$('st').textContent=await r.text();setTimeout(st,600);}
@@ -136,5 +143,5 @@ function rb(){if(confirm('重启板子？'))cmd('REBOOT');}
 async function lg(){const t=await (await fetch('/api/log')).text();$('logbox').textContent=t||'(空)';}
 async function saveAdv(){const t=$('adv').value.trim();if(!t)return;const r=await fetch('/api/set',{method:'POST',body:t});$('am').textContent=await r.text();st();}
 $('brightness').oninput=e=>$('bv').textContent=e.target.value;
-setInterval(st,3000);st();
+setInterval(function(){st(false);},1000);st(true);
 </script>

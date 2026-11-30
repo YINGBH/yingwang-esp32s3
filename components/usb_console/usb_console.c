@@ -45,6 +45,8 @@ void app_set_portal_auth(bool on);
 void app_set_esl_partial(bool on);
 void app_ui_wake(void);
 #include "esl_ble.h"
+esp_err_t webui_start(void);
+void webui_stop(void);
 #include "hitokoto.h"
 
 /* 截图期间把日志"吞掉"：不临时改全局日志级别（那会覆盖别的模块单独调过的级别，
@@ -1300,6 +1302,11 @@ static void cli_task(void *arg)
             printf("@{\"ok\":%s,\"code\":\"%s\",\"conf\":[%.2f,%.2f,%.2f,%.2f]}\n",
                    rc == 0 ? "true" : "false", code, conf[0], conf[1], conf[2], conf[3]);
             fflush(stdout);
+        } else if (strcmp(line, "WEBSRV 1") == 0) {
+            if (webui_start() == ESP_OK) { reply_ok(); } else { reply_err("webfail"); }
+        } else if (strcmp(line, "WEBSRV 0") == 0) {
+            webui_stop();
+            reply_ok();
         } else if (strcmp(line, "ESL") == 0) {
             esp_err_t e = esl_ble_push_manual(true);   /* 手动推：绕过网络门 */
             printf("@{\"ok\":%s}\n", e == ESP_OK ? "true" : "false");

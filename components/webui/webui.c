@@ -309,6 +309,7 @@ static esp_err_t set_post(httpd_req_t *req)
             esl_changed = true;
         } else if (EQ("esl_opts")) {
             cfg.esl_opts = (uint8_t) atoi(v);
+            cfg.esl_opts_valid = 1;    /* 关键：置位才会持久生效，否则重启回退默认 */
             esl_changed = true;
         } else if (EQ("esl_text")) {
             snprintf(cfg.esl_text, sizeof(cfg.esl_text), "%s", v);
@@ -533,7 +534,14 @@ esp_err_t webui_start(void)
     }
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.max_uri_handlers = 8;
-    cfg.stack_size = 8192;
+    cfg.max_open_sockets = 12;      /* 允许多连接/轮询，避免连接耗尽 */
+    cfg.backlog_conn = 12;
+    cfg.lru_purge_enable = true;    /* 连接满时回收最久未用，防卡死 */
+    cfg.keep_alive_enable = true;   /* 复用连接，减少 TIME_WAIT/重连 */
+    cfg.keep_alive_idle = 8;
+    cfg.keep_alive_interval = 5;
+    cfg.keep_alive_count = 3;
+    cfg.stack_size = 10240;
     cfg.uri_match_fn = httpd_uri_match_wildcard;
     if (httpd_start(&s_srv, &cfg) != ESP_OK) {
         ESP_LOGE(TAG, "HTTP 服务启动失败");

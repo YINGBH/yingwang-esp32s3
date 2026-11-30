@@ -184,7 +184,7 @@ static void beep_once(int16_t *chunk, int total, float *phase)
         esp_err_t werr = i2s_channel_write(s_tx, chunk, (size_t) n * 4, &w,
                                            pdMS_TO_TICKS(500));
         if (werr != ESP_OK) {
-            ESP_LOGW(TAG, "闹钟 I2S 写入失败: %s", esp_err_to_name(werr));
+            ESP_LOGD(TAG, "闹钟 I2S 写入失败: %s", esp_err_to_name(werr));
             break;
         }
         done += n;
@@ -269,7 +269,7 @@ static void tick_task(void *arg)
         esp_err_t werr = i2s_channel_write(s_tx, chunk, (size_t) n * 4, &w,
                                            pdMS_TO_TICKS(60));
         if (werr != ESP_OK) {
-            ESP_LOGW(TAG, "按键音 I2S 写入失败: %s", esp_err_to_name(werr));
+            ESP_LOGD(TAG, "按键音 I2S 写入失败: %s", esp_err_to_name(werr));
             break;
         }
         done += n;
@@ -348,7 +348,7 @@ void beep_play_pcm(const int16_t *pcm, int samples)
         esp_err_t werr = i2s_channel_write(s_tx, chunk, (size_t) n * 4, &w,
                                            pdMS_TO_TICKS(500));
         if (werr != ESP_OK) {
-            ESP_LOGW(TAG, "PCM I2S 写入失败: %s", esp_err_to_name(werr));
+            ESP_LOGD(TAG, "PCM I2S 写入失败: %s", esp_err_to_name(werr));
             break;
         }
         done += n;
