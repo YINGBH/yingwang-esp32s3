@@ -467,11 +467,38 @@ static void draw_header(const char *title, int state)
     }
 }
 
+/* 按像素宽度截断 UTF-8 文本：信息页/天气页的长描述不该撑出屏幕 */
+static void text_clip_px(const char *src, char *dst, size_t cap, int maxpx, uint8_t scale)
+{
+    size_t n = 0;
+    int used = 0;
+    while (*src != '\0' && n + 5 < cap) {
+        unsigned char b = (unsigned char) *src;
+        size_t len = (b < 0x80) ? 1
+                     : ((b & 0xE0) == 0xC0) ? 2
+                     : ((b & 0xF0) == 0xE0) ? 3 : 4;
+        char one[8] = { 0 };
+        memcpy(one, src, len);
+        int w = bsp_display_text_width(one, scale);
+        if (used + w > maxpx) {
+            break;
+        }
+        memcpy(dst + n, one, len);
+        n += len;
+        used += w;
+        src += len;
+    }
+    dst[n] = '\0';
+}
+
 /* 一行「标签  值」 */
 static int draw_row(int y, const char *label, const char *value, uint16_t color)
 {
     bsp_display_text(8, y, label, TH_DIM, TH_BG, 1);
-    bsp_display_text(8 + text_w(label, 1) + 4, y, value, color, TH_BG, 1);
+    int x0 = 8 + text_w(label, 1) + 4;
+    char vbuf[96];
+    text_clip_px(value, vbuf, sizeof(vbuf), 236 - x0, 1);   /* 留 4px 右边距 */
+    bsp_display_text(x0, y, vbuf, color, TH_BG, 1);
     return y + 18;
 }
 
@@ -694,7 +721,7 @@ static void render_info(void)
 
     int y = 106;
     if (tw.weather_valid) {
-        snprintf(buf, sizeof(buf), "%s %dC   湿度 %d%%", tw.desc, tw.temp_c, tw.humidity);
+        snprintf(buf, sizeof(buf), "%s %d°C   湿度 %d%%", tw.desc, tw.temp_c, tw.humidity);
         y = draw_row(y, "天气", buf, TH_INFO);
     } else {
         y = draw_row(y, "天气", tw.fetching ? "获取中" : "无数据", TH_DIM);
@@ -1180,6 +1207,23 @@ static const char *stats_title(int score)
 
 static void draw_weather_icon(int ox, int oy, int code, const uint16_t *bg_pixels);
 
+/* 天空动画用的圆/云（只有 fill_rect，用逐行填充近似圆） */
+static void sky_circle(int cx, int cy, int r, uint16_t c)
+{
+    for (int dy = -r; dy <= r; dy++) {
+        int w = (int) sqrtf((float) (r * r - dy * dy));
+        bsp_display_fill_rect(cx - w, cy + dy, 2 * w + 1, 1, c);
+    }
+}
+
+static void sky_cloud(int cx, int cy, int s, uint16_t c)
+{
+    sky_circle(cx - 8 * s, cy + 2 * s, 5 * s, c);
+    sky_circle(cx + 7 * s, cy + 2 * s, 5 * s, c);
+    sky_circle(cx, cy - 2 * s, 7 * s, c);
+    bsp_display_fill_rect(cx - 12 * s, cy + 2 * s, 24 * s, 5 * s, c);
+}
+
 static uint16_t wx_lerp(uint16_t a, uint16_t b, int t)
 {
     int ar = (a >> 11) & 0x1F, ag = (a >> 5) & 0x3F, ab = a & 0x1F;
@@ -1198,18 +1242,103 @@ static void render_weather(void)
 
     int code = tw.weather_valid ? tw.code
              : (tw.daily_valid ? tw.fc[0].code : -1);
-    /* 背景：按天气选顶部、底部色，逐行渐变。
-       不按 tw.hour 判断昼夜：时区未设置时 hour 是 UTC，白天会被误判成夜间。 */
-    uint16_t top, bot;
-    if (code == 0 || code == 1)       { top = 0x2CBF; bot = 0x1A7F; }
-    else if (code == 3 || code == 45 || code == 48) { top = 0x4A69; bot = 0x2945; }
-    else if (code >= 71 && code <= 77) { top = 0x4A89; bot = 0x2965; }
-    else if (code >= 95)              { top = 0x39E7; bot = 0x18E3; }
-    else                              { top = 0x3186; bot = 0x2104; }
+    /* 天气分类（WMO）：0/1 晴，2 多云，3/45/48 阴雾，51-67 雨，71-77/85-86 雪，80-82 阵雨，95+ 雷 */
+    bool rainy = (code >= 51 && code <= 67) || (code >= 80 && code <= 82) || code >= 95;
+    bool snowy = (code >= 71 && code <= 77) || (code >= 85 && code <= 86);
 
-    for (int y = 24; y < 240; y++) {
-        int t = (y - 24) * 255 / 215;
-        bsp_display_fill_rect(0, y, 240, 1, wx_lerp(top, bot, t));
+    /* 三段渐变（顶/中/底，中间最亮），接近手机天气的天空感。
+       不按 tw.hour 判断昼夜：时区未设置时 hour 是 UTC，白天会被误判成夜间。 */
+    uint16_t top, mid, bot;
+    if (code == 0 || code == 1)       { top = 0x1C7F; mid = 0x3DDF; bot = 0x1A5F; }  /* 晴：亮蓝 */
+    else if (code == 2)               { top = 0x4B6F; mid = 0x7477; bot = 0x3A2C; }  /* 多云：蓝灰 */
+    else if (snowy)                   { top = 0x4A69; mid = 0x5AEB; bot = 0x39C7; }  /* 雪：蓝灰亮 */
+    else if (rainy)                   { top = 0x2945; mid = 0x3A6E; bot = 0x18C3; }  /* 雨：暗蓝 */
+    else                              { top = 0x4228; mid = 0x52AA; bot = 0x3186; }  /* 阴/雾：灰 */
+
+    for (int y = 0; y < 240; y++) {
+        int p = y * 510 / 239;
+        uint16_t c = (p <= 255) ? wx_lerp(top, mid, p) : wx_lerp(mid, bot, p - 255);
+        bsp_display_fill_rect(0, y, 240, 1, c);
+    }
+
+    /* 天空动画：云横向飘、雨/雪下落（画在文字之前，文字后画会盖在上面） */
+    {
+        int64_t t = now_ms();
+        bool cloudy = (code >= 2);      /* 除 0/1（晴）外都有云：阴/雾/雨/雪/雷 */
+        const uint16_t CLOUDC = 0x967F;   /* 浅蓝白，像远处云 */
+        const uint16_t DROPC  = 0x9DFF;
+        const uint16_t SNOWC  = 0xD6FF;
+
+        if (code == 0 || code == 1) {
+            /* 晴：太阳光晕呼吸 + 缓慢旋转的光芒（像手机天气的太阳） */
+            int hcx = 28, hcy = 46;
+            int ph = (int) ((t / 20) % 200);               /* 4 秒一个来回 */
+            int amt = ph < 100 ? ph : 200 - ph;            /* 0..100 */
+            int R = 14 + amt / 8;                          /* 14..26 */
+            int q = R - 3;
+            uint16_t halo = wx_lerp(0x6B24, 0xFFE0, amt * 255 / 100);
+            for (int dy = -R; dy <= R; dy++) {
+                int ro = (int) sqrtf((float) (R * R - dy * dy));
+                int dya = dy < 0 ? -dy : dy;
+                int ri = (dya < q) ? (int) sqrtf((float) (q * q - dy * dy)) : 0;
+                if (ro <= 0) {
+                    continue;
+                }
+                if (ri > 0) {
+                    if (ro - ri > 0) {
+                        bsp_display_fill_rect(hcx - ro, hcy + dy, ro - ri, 1, halo);
+                        bsp_display_fill_rect(hcx + ri, hcy + dy, ro - ri, 1, halo);
+                    }
+                } else {
+                    bsp_display_fill_rect(hcx - ro, hcy + dy, 2 * ro + 1, 1, halo);
+                }
+            }
+            /* 光芒：12 束，每 40ms 转 1 度 */
+            int ang = (int) ((t / 40) % 360);
+            for (int i = 0; i < 12; i++) {
+                float a = (float) ((ang + i * 30) % 360) * 3.14159265f / 180.0f;
+                float ca = cosf(a), sa = sinf(a);
+                for (int k = 0; k < 3; k++) {
+                    int rr = 14 + k * 4;
+                    int px = hcx + (int) (ca * rr);
+                    int py = hcy + (int) (sa * rr);
+                    bsp_display_fill_rect(px - 1, py - 1, 2, 2, halo);
+                }
+            }
+        }
+
+        if (cloudy) {
+            for (int i = 0; i < 2; i++) {
+                int span = 320;   /* -40..280 循环 */
+                int cx = (int) ((t / (90 - i * 30) + i * 140) % span) - 40;
+                int cy = 18 + i * 26;
+                sky_cloud(cx, cy, 1, CLOUDC);
+            }
+        }
+        if (rainy) {
+            for (int i = 0; i < 12; i++) {
+                int x = 8 + i * 19;
+                int y = (int) ((t / 25 + i * 31) % 104);
+                bsp_display_fill_rect(x, y, 2, 7, DROPC);
+            }
+        }
+        if (snowy) {
+            for (int i = 0; i < 14; i++) {
+                int x = (i * 19 + (int) ((t / 90) % 40)) % 240;
+                int y = (int) ((t / 70 + i * 23) % 104);
+                bsp_display_fill_rect(x, y, 2, 2, SNOWC);
+            }
+        }
+    }
+
+    /* 整屏渐变自带标题栏：标题 + 城市（手机天气风格） */
+    bsp_display_text(8, 4, "天气", 0xFFFF, -1, 1);
+    {
+        app_settings_t cfg;
+        config_store_snapshot(&cfg);
+        if (cfg.city[0] != '\0') {
+            bsp_display_text(64, 4, cfg.city, 0xC618, -1, 1);
+        }
     }
 
     const uint16_t WFG  = 0xFFFF;   /* 主文字：白 */
@@ -1230,8 +1359,8 @@ static void render_weather(void)
         uint16_t iconbg[24 * 24];
         for (int yy = 0; yy < 24; yy++) {
             int gy = 34 + yy;
-            int t = (gy - 24) * 255 / 215;
-            uint16_t c = wx_lerp(top, bot, t);
+            int p = gy * 510 / 239;
+            uint16_t c = (p <= 255) ? wx_lerp(top, mid, p) : wx_lerp(mid, bot, p - 255);
             for (int xx = 0; xx < 24; xx++) {
                 iconbg[yy * 24 + xx] = c;
             }
@@ -1241,15 +1370,24 @@ static void render_weather(void)
 
     /* 右上：温度 + 描述 + 湿度 */
     if (tw.weather_valid) {
-        snprintf(buf, sizeof(buf), "%dC", tw.temp_c);
+        snprintf(buf, sizeof(buf), "%d°C", tw.temp_c);
         bsp_display_text(58, 34, buf, WFG, -1, 3);
         const char *d = (tw.desc && tw.desc[0]) ? tw.desc : time_weather_wmo_text(tw.code);
-        bsp_display_text(140, 40, d, WFG, -1, 2);
+        /* 右侧只剩 78px：2 字能放大，更长的退回 1 倍并按宽度截断 */
+        char dbuf[32];
+        if (bsp_display_text_width(d, 2) <= 76) {
+            bsp_display_text(162, 34, d, WFG, -1, 2);
+        } else {
+            text_clip_px(d, dbuf, sizeof(dbuf), 76, 1);
+            bsp_display_text(162, 34, dbuf, WFG, -1, 1);
+        }
         snprintf(buf, sizeof(buf), "湿度 %d%%", tw.humidity);
-        bsp_display_text(140, 70, buf, WFG2, -1, 1);
+        bsp_display_text(162, 70, buf, WFG2, -1, 1);
     } else if (tw.daily_valid) {
         const char *d = tw.fc[0].desc[0] ? tw.fc[0].desc : time_weather_wmo_text(tw.fc[0].code);
-        bsp_display_text(58, 44, d, WFG, -1, 2);
+        char dbuf[32];
+        text_clip_px(d, dbuf, sizeof(dbuf), 174, 2);
+        bsp_display_text(58, 44, dbuf, WFG, -1, 2);
     }
 
     /* 三天预报 */
@@ -1260,8 +1398,11 @@ static void render_weather(void)
             bsp_display_text(10, y, lbl[i], WFG2, -1, 1);
             const char *fd = tw.fc[i].desc[0] ? tw.fc[i].desc
                                               : time_weather_wmo_text(tw.fc[i].code);
-            bsp_display_text(54, y, fd, WFG, -1, 1);
-            snprintf(buf, sizeof(buf), "%d~%dC", tw.fc[i].tmin, tw.fc[i].tmax);
+            /* 描述列只有 54..146：按像素截断，别压到右边的温度列 */
+            char fbuf[32];
+            text_clip_px(fd, fbuf, sizeof(fbuf), 90, 1);
+            bsp_display_text(54, y, fbuf, WFG, -1, 1);
+            snprintf(buf, sizeof(buf), "%d~%d°C", tw.fc[i].tmin, tw.fc[i].tmax);
             bsp_display_text(150, y, buf, WFG, -1, 1);
         }
         snprintf(buf, sizeof(buf), "日出 %s  日落 %s", tw.sunrise, tw.sunset);
@@ -1604,6 +1745,19 @@ static const char *reset_text(esp_reset_reason_t r)
     }
 }
 
+/* 账号打码：系统页常被拍照/截图，长号只留前 3 后 4 */
+static void mask_user(char *dst, size_t cap, const char *src)
+{
+    size_t n = strlen(src);
+    if (n >= 9) {
+        snprintf(dst, cap, "%.3s****%.4s", src, src + n - 4);
+    } else if (n > 0) {
+        snprintf(dst, cap, "****");
+    } else {
+        snprintf(dst, cap, "未配置");
+    }
+}
+
 /* 系统信息页：固件、内存、WiFi、账号、模型 */
 /* 固件体积：校验一次要 200ms，缓存起来，别每帧都做 */
 static uint32_t fw_size_kb(void)
@@ -1692,7 +1846,9 @@ static void render_sys(void)
         y = draw_row(y, "信号", "--", TH_DIM);
     }
 
-    y = draw_row(y, "账号", cfg.user[0] ? cfg.user : "未配置", TH_FG);
+    char umask[40];
+    mask_user(umask, sizeof(umask), cfg.user);
+    y = draw_row(y, "账号", umask, TH_FG);
 
     /* 底部：复位原因 + 提示 */
     snprintf(buf, sizeof(buf), "%s", reset_text(esp_reset_reason()));
@@ -2117,9 +2273,9 @@ static void render_clock(void)
                                           ? s_clock_bg + (size_t) 18 * 240 + 6 : NULL;
                 draw_weather_icon(6, 18, tw.code, icon_bg);
                 if (charging) {
-                    snprintf(buf, sizeof(buf), "%s %dC 充电", tw.desc, tw.temp_c);
+                    snprintf(buf, sizeof(buf), "%s %d°C 充电", tw.desc, tw.temp_c);
                 } else {
-                    snprintf(buf, sizeof(buf), "%s %dC", tw.desc, tw.temp_c);
+                    snprintf(buf, sizeof(buf), "%s %d°C", tw.desc, tw.temp_c);
                 }
                 if (has_bg) {
                     bsp_display_text(6 + 26 + 1, 22 + 1, buf, COLOR_BLACK, -1, 1);
@@ -2700,6 +2856,9 @@ void ui_goto(int idx)
     s_clock_full = true;
     s_cal_day = -1;
     s_ui_freeze = false;      /* 切页时顺手解冻，避免截图后卡在冻结状态 */
+    /* 夜间极简时主循环只画 HH:MM、不理会 s_screen，串口/网页切页会"没反应"。
+       这里给一个和按键一样的临时唤醒窗口，60 秒内正常显示目标页，之后回极简。 */
+    night_lite_wake_set(now_ms() + NIGHT_LITE_WAKE_MS);
 }
 static void ble_exclusive_begin(void);
 static void ble_exclusive_end(void);
@@ -3125,8 +3284,7 @@ static void ui_task(void *arg)
             break;
         }
         case SC_WEATHER:
-            draw_header("天气", s_state);
-            render_weather();
+            render_weather();   /* 自带整屏渐变背景与标题，不用主题标题栏 */
             break;
         case SC_QR:
             draw_header("二维码", s_state);
@@ -3157,7 +3315,8 @@ static void ui_task(void *arg)
 
         uint32_t wait_ms = (sc == SC_TIMER || sc == SC_STOPWATCH) ? 200
                            : (sc == SC_CLOCK ? 150
-                           : (sc == SC_INFO ? 300 : 500));
+                           : (sc == SC_WEATHER ? 150
+                           : (sc == SC_INFO ? 300 : 500)));
         if (s_aod) {
             wait_ms = 1000;            /* 低亮度常显：一秒刷一次足够，省点 CPU/SPI */
         }

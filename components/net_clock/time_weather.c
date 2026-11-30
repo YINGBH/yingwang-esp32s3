@@ -32,6 +32,12 @@ static const char *TAG = "clock";
 #define RESP_MAX 6144                      /* 国内天气 JSON 约 4KB */
 
 static time_weather_t s_tw;
+/* s_tw 的十几个字段是分批写的（当前天气 / 预报 / 日出日落 / AQI），
+   UI 每 150ms 取一次快照；不加锁偶尔会读到"新温度 + 旧天气码"的半成品帧。
+   用互斥量把多字段更新和整块快照串起来（单字段 bool/int 本身原子，没包）。 */
+static SemaphoreHandle_t s_tw_lock;
+static void tw_lock(void)   { if (s_tw_lock) xSemaphoreTake(s_tw_lock, portMAX_DELAY); }
+static void tw_unlock(void) { if (s_tw_lock) xSemaphoreGive(s_tw_lock); }
 static char s_lat[16] = "39.90";
 static char s_lon[16] = "116.41";
 static char s_city[32] = "北京";
@@ -186,13 +192,17 @@ static bool fetch_weather(void)
         cJSON *code = cJSON_GetObjectItem(cur, "weather_code");
 
         if (cJSON_IsNumber(temp) && cJSON_IsNumber(hum) && cJSON_IsNumber(code)) {
+            tw_lock();
             s_tw.temp_c = (int) (temp->valuedouble + (temp->valuedouble >= 0 ? 0.5 : -0.5));
             s_tw.humidity = hum->valueint;
             s_tw.code = code->valueint;
             s_tw.desc = time_weather_wmo_text(s_tw.code);
             s_tw.weather_valid = true;
+            int t_c = s_tw.temp_c, hm = s_tw.humidity;
+            const char *ds = s_tw.desc;
+            tw_unlock();
             ok = true;
-            ESP_LOGI(TAG, "天气: %s %d°C 湿度 %d%%", s_tw.desc, s_tw.temp_c, s_tw.humidity);
+            ESP_LOGI(TAG, "天气: %s %d°C 湿度 %d%%", ds, t_c, hm);
         }
     }
 
@@ -206,6 +216,7 @@ static bool fetch_weather(void)
         cJSON *set  = cJSON_GetObjectItem(daily, "sunset");
 
         if (cJSON_IsArray(code) && cJSON_IsArray(tmax) && cJSON_IsArray(tmin)) {
+            tw_lock();
             for (int i = 0; i < 3 && i < cJSON_GetArraySize(code); i++) {
                 cJSON *c0 = cJSON_GetArrayItem(code, i);
                 cJSON *c1 = cJSON_GetArrayItem(tmax, i);
@@ -217,6 +228,7 @@ static bool fetch_weather(void)
                 }
             }
             s_tw.daily_valid = true;
+            tw_unlock();
             ok = true;
         }
         /* sunrise/sunset 形如 "2026-10-31T06:42"，只取时分 */
@@ -293,11 +305,14 @@ static bool fetch_air(void)
         cJSON *aqi = cJSON_GetObjectItem(cur, "us_aqi");
         cJSON *pm = cJSON_GetObjectItem(cur, "pm2_5");
         if (cJSON_IsNumber(aqi)) {
+            tw_lock();
             s_tw.aqi = (int) aqi->valuedouble;
             s_tw.pm25 = cJSON_IsNumber(pm) ? (int) pm->valuedouble : 0;
             s_tw.aqi_valid = true;
+            int a = s_tw.aqi, p25 = s_tw.pm25;
+            tw_unlock();
             ok = true;
-            ESP_LOGI(TAG, "空气质量: AQI %d PM2.5 %d", s_tw.aqi, s_tw.pm25);
+            ESP_LOGI(TAG, "空气质量: AQI %d PM2.5 %d", a, p25);
         }
     }
     cJSON_Delete(root);
@@ -401,10 +416,12 @@ static void weather_load_nvs(void)
     time_weather_t tmp;
     size_t len = sizeof(tmp);
     if (nvs_get_blob(h, WX_KEY, &tmp, &len) == ESP_OK && len == sizeof(tmp)) {
+        tw_lock();
         s_tw = tmp;
         /* 指针字段用 code 还原，避免悬空指针 */
         s_tw.desc = tmp.weather_valid ? time_weather_wmo_text(s_tw.code) : NULL;
         s_tw.fetching = false;
+        tw_unlock();
         ESP_LOGI(TAG, "已载入上次天气：%dC %d%% %s", s_tw.temp_c, s_tw.humidity,
                  s_tw.desc ? s_tw.desc : "-");
         /* 恢复"上次更新时间"，这样离线时也能显示数据有多旧 */
@@ -592,6 +609,9 @@ void time_weather_start(const char *lat, const char *lon, const char *city)
     tzset();
     s_tw.desc = "未知";
     s_tw.last_update_s = -1;
+    if (s_tw_lock == NULL) {
+        s_tw_lock = xSemaphoreCreateMutex();
+    }
 
     xTaskCreate(clock_task, "clock", 6144, NULL, 2, NULL);
     ESP_LOGI(TAG, "对时和天气任务已启动，位置 %s (%s,%s)", s_city, s_lat, s_lon);
@@ -600,7 +620,9 @@ void time_weather_start(const char *lat, const char *lon, const char *city)
 void time_weather_get(time_weather_t *out)
 {
     if (out == NULL) return;
+    tw_lock();
     *out = s_tw;
+    tw_unlock();
 }
 
 bool time_weather_is_exact(void)

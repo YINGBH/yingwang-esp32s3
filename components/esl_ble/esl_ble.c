@@ -381,6 +381,18 @@ static int draw8s(int x, int y, uint8_t ch, int ink)
 
 static int draw16(int x, int y, uint16_t cp, int ink)
 {
+    if (cp == 0x00B0) {
+        /* 度符号：16px 行里也没有，手绘 6x6 空心圈，占 8px */
+        static const uint8_t deg[6] = { 0x1E, 0x21, 0x21, 0x21, 0x21, 0x1E };
+        for (int r = 0; r < 6; r++) {
+            for (int c = 0; c < 6; c++) {
+                if (deg[r] & (0x20 >> c)) {
+                    ink_at(x + 1 + c, y + r, ink);
+                }
+            }
+        }
+        return 8;
+    }
     const uint8_t *g = glyph16(cp);
     if (g == NULL) {
         return draw8(x, y, '?', ink) * 2;
@@ -398,6 +410,18 @@ static int draw16(int x, int y, uint16_t cp, int ink)
 
 static int draw12(int x, int y, uint16_t cp, int ink)
 {
+    if (cp == 0x00B0) {
+        /* 度符号：font12x12 里没有，手绘一个 4x4 空心小圈当上标，占 8px */
+        static const uint8_t deg[4] = { 0x6, 0x9, 0x9, 0x6 };
+        for (int r = 0; r < 4; r++) {
+            for (int c = 0; c < 4; c++) {
+                if (deg[r] & (0x8 >> c)) {
+                    ink_at(x + 2 + c, y + r, ink);
+                }
+            }
+        }
+        return 8;
+    }
     const uint8_t *g = glyph12(cp);
     if (g == NULL) {
         return draw8(x, y, '?', ink);
@@ -473,7 +497,7 @@ static int text_w(const char *s)
     const char *p = s;
     while (*p) {
         uint16_t cp = next_cp(&p);
-        w += (cp < 0x80) ? 8 : 16;
+        w += (cp < 0x80 || cp == 0x00B0) ? 8 : 16;
     }
     return w;
 }
@@ -500,7 +524,7 @@ static int text12_w(const char *s)
     const char *p = s;
     while (*p) {
         uint16_t cp = next_cp(&p);
-        w += (cp < 0x80) ? 8 : 12;
+        w += (cp < 0x80 || cp == 0x00B0) ? 8 : 12;
     }
     return w;
 }
@@ -894,14 +918,21 @@ static void draw_big_date(int y)
     for (const char *p = tb; *p; p++) {
         w += 16;                     /* 放大 2 倍后 ASCII 16px 宽 */
     }
-    text_big(tb, (ESL_W - w) / 2, y, INK_BLACK, 2);
 
-    /* 日期下面补一行星期，信息更完整 */
+    /* 星期和日期并列：星期 16px 竖直居中于 32px 的日期左边，整体水平居中 */
     if (tw.time_valid) {
         static const char *WD[] = { "日", "一", "二", "三", "四", "五", "六" };
         char wd[16];
         snprintf(wd, sizeof(wd), "星期%s", WD[(tw.weekday % 7 + 7) % 7]);
-        text12(wd, (ESL_W - text12_w(wd)) / 2, y + 34, INK_BLACK);
+        int wdw = text_w(wd);
+        int x = (ESL_W - (wdw + 10 + w)) / 2;
+        if (x < 4) {
+            x = 4;                   /* 极长日期时保底，别贴死左边框 */
+        }
+        text(wd, x, y + 8, INK_BLACK);
+        text_big(tb, x + wdw + 10, y, INK_BLACK, 2);
+    } else {
+        text_big(tb, (ESL_W - w) / 2, y, INK_BLACK, 2);
     }
 }
 
@@ -1013,10 +1044,10 @@ static void draw_info(void)
     /* 大字时间布局：时间顶替日历区 */
     if (s_layout == 1) {
         draw_big_date(40);
+        int y = custom[0] ? 82 : 96;
         if (custom[0]) {
-            /* 超宽时按 UTF-8 字符边界截到屏内，避免画到面板外。
-               12px 汉字、8px ASCII，留 8px 边距。 */
-            int cw = text12_w(custom);
+            /* 16px 汉字 / 8px ASCII：比原来的 12px 更清楚；超宽按字符边界截断 */
+            int cw = text_w(custom);
             if (cw > ESL_W - 8) {
                 const char *q = custom;
                 int used = 0;
@@ -1025,7 +1056,7 @@ static void draw_info(void)
                 while (*q && k < sizeof(clipped) - 4) {
                     const char *before = q;
                     uint16_t cp = next_cp(&q);
-                    int step = (cp < 0x80) ? 8 : 12;
+                    int step = (cp < 0x80 || cp == 0x00B0) ? 8 : 16;
                     if (used + step > ESL_W - 8) {
                         break;
                     }
@@ -1035,22 +1066,33 @@ static void draw_info(void)
                     k += n;
                 }
                 clipped[k] = '\0';
-                text12(clipped, (ESL_W - used) / 2, 88, INK_BLACK);
+                text(clipped, (ESL_W - used) / 2, y, INK_BLACK);
             } else {
-                text12(custom, (ESL_W - cw) / 2, 88, INK_BLACK);
+                text(custom, (ESL_W - cw) / 2, y, INK_BLACK);
             }
+            y += 18;
         }
-        if (s_opts & ESL_OPT_WEATHER) {
-            if ((s_opts & ESL_OPT_WEATHER) && tw.weather_valid) {
-                snprintf(buf, sizeof(buf), "%dC HUM %d", tw.temp_c, tw.humidity);
-                int w = text12_w(buf);
-                text12(buf, (ESL_W - w) / 2, 104, INK_BLACK);
+        if ((s_opts & ESL_OPT_WEATHER) && tw.weather_valid) {
+            /* 天气词 + 温度 + 湿度：太长就逐字削减天气词，保证整行不越界 */
+            const char *d = (tw.desc && tw.desc[0]) ? tw.desc : time_weather_wmo_text(tw.code);
+            char line[96], dcut[24];
+            int dn = 8;
+            for (;;) {
+                utf8_head(d, dcut, sizeof(dcut), dn);
+                snprintf(line, sizeof(line), "%s %d°C HUM %d", dcut, tw.temp_c, tw.humidity);
+                if (text_w(line) <= ESL_W - 8 || dn <= 1) {
+                    break;
+                }
+                dn--;
             }
+            int w = text_w(line);
+            text(line, (ESL_W - w) / 2, y, INK_BLACK);
+            y += 16;
         }
         if ((s_opts & ESL_OPT_SUN) && tw.daily_valid && tw.sunrise[0]) {
             snprintf(buf, sizeof(buf), "日出%s 日落%s", tw.sunrise, tw.sunset);
             int w = text12_w(buf);
-            text12(buf, (ESL_W - w) / 2, 116, INK_BLACK);
+            text12(buf, (ESL_W - w) / 2, y, INK_BLACK);
         }
         return;
     }
@@ -1110,7 +1152,7 @@ static void draw_info(void)
 
     /* ---------------- 右下角天气面板 ----------------
        竖分隔线 + 图标(32) + 温度(16px) + 天气(12px) + 湿度/明天(12px)
-       注意：字库只有 ASCII + 汉字，没有 ° 符号，温度写成 "14C" */
+       字库只有 ASCII + 汉字，没有 °：温度行和 HUM 行的 ° 都是手绘小圈 */
     {
         const int px0 = 172;              /* 面板左边界（日历 7 列 x24 到 170） */
         const int py0 = 42;
@@ -1144,7 +1186,18 @@ static void draw_info(void)
                     bw += 16;                    /* ASCII 放大 2 倍后 16px/字 */
                 }
                 text_big(tb, px0 + 4, py0 + 2, INK_BLACK, 2);
-                text("C", px0 + 4 + bw + 2, py0 + 18, INK_BLACK);
+                /* 度符号：字库没有 °，手绘 6x6 空心圈贴在大字右上，再接 C */
+                int dx = px0 + 4 + bw + 2;
+                for (int r = 0; r < 6; r++) {
+                    for (int c = 0; c < 6; c++) {
+                        bool on = (r == 0 || r == 5) ? (c >= 1 && c <= 4)
+                                                     : (c == 0 || c == 5);
+                        if (on) {
+                            put_px(dx + c, py0 + 2 + r, false);
+                        }
+                    }
+                }
+                text("C", dx + 7, py0 + 18, INK_BLACK);
             }
 
             /* 天气词（16px，坏天气红色），左下方 */

@@ -110,17 +110,20 @@ def pick_font(candidates, size):
     return None, None
 
 
-def render_glyph(font, ch, w, h, baseline=False):
+def render_glyph(font, ch, w, h, baseline=False, top=False):
     """把一个字符渲染成 h 行 w 位（1 = 亮点）
 
     关键：**不要按字形的墨迹包围盒去居中**。
     以前那样做，'.' 只有 2 行高，居中后跑到第 7~8 行（竖直中间），
     看起来像横杠 —— "v1.7.0" 会显示成 "v1-7-0"。
     现在按基线对齐（ASCII）或整字居中（CJK），所有字符共用同一基线。
+    top=True 用于 "°" 这类上标符号：画在字框顶部，别掉到中间去。
     """
     img = Image.new("L", (w, h), 0)
     d = ImageDraw.Draw(img)
-    if baseline:
+    if top:
+        d.text((w // 2, 0), ch, fill=255, font=font, anchor="mt")
+    elif baseline:
         ascent, _descent = font.getmetrics()
         base_y = ascent
         if base_y > h - 2:
@@ -170,9 +173,14 @@ def main():
     if not seen:
         print("[警告] 源码里没扫到中文，界面会是空白")
 
+    # 温度单位要 "°C"：° 不在汉字区，单独补一个（按 CJK 宽度、画在顶端做上标）
+    for ch in "°":
+        if ch not in seen:
+            seen.append(ch)
+
     cjk_rows = []
     for ch in seen:
-        cjk_rows.extend(render_glyph(cjk_font, ch, CJK_W, CJK_H))
+        cjk_rows.extend(render_glyph(cjk_font, ch, CJK_W, CJK_H, top=(ch == "°")))
 
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
 
