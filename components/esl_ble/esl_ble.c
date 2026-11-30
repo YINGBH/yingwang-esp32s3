@@ -442,7 +442,9 @@ static int draw12(int x, int y, uint16_t cp, int ink)
     for (int r = 0; r < 12; r++) {
         uint16_t row = g[r];
         for (int c = 0; c < 12; c++) {
-            if (row & (0x8000 >> c)) {
+            /* 12px 字模存在 bit11..0（MSB 在 bit11），必须用 0x800 起取，
+               否则右移 4px 并丢掉最右 4 列 → 字形残缺/错位 */
+            if (row & (0x800 >> c)) {
                 ink_at(x + c, y + r, ink);
             }
         }
@@ -1115,36 +1117,48 @@ static void draw_info(void)
     /* 大字时间布局：时间顶替日历区 */
     if (s_layout == 1) {
         draw_big_date(40);
-        int y = custom[0] ? 82 : 96;
+        int y = custom[0] ? 74 : 94;   /* 上移：给底部日出日落留出黑边框空隙 */
         if (custom[0]) {
-            /* 16px 汉字 / 8px ASCII：比原来的 12px 更清楚；超宽按字符边界截断 */
+            /* 一言/自定义：优先 16px 单行；放不下就用 16px 自动折行（最多两行，
+               约 16 字/行，两行可容 32 字，覆盖 31 字存储上限），保持字号清晰不缩小。 */
+            const int avail = ESL_W - 16;   /* 280：两侧各留 8px 避开 4px 黑边框 */
             int cw = text_w(custom);
-            if (cw > ESL_W - 8) {
-                const char *q = custom;
-                int used = 0;
-                char clipped[96];   /* 局部：draw_info 可能被多任务调用，static 会重入踩踏 */
-                size_t k = 0;
-                while (*q && k < sizeof(clipped) - 4) {
-                    const char *before = q;
-                    uint16_t cp = next_cp(&q);
-                    int step = (cp < 0x80 || cp == 0x00B0) ? 8 : 17;
-                    if (used + step > ESL_W - 8) {
-                        break;
-                    }
-                    used += step;
-                    size_t n = (size_t)(q - before);
-                    memcpy(clipped + k, before, n);
-                    k += n;
-                }
-                clipped[k] = '\0';
-                text(clipped, (ESL_W - used) / 2, y, INK_BLACK);
-            } else {
+            if (cw <= avail) {
                 text(custom, (ESL_W - cw) / 2, y, INK_BLACK);
+                y += 18;
+            } else {
+                /* 16px 按字符边界折成最多 2 行 */
+                char lines[2][72];
+                int nl = 0;
+                const char *q = custom;
+                while (*q && nl < 2) {
+                    const char *start = q;
+                    int used = 0;
+                    while (*q) {
+                        const char *before = q;
+                        uint16_t cp = next_cp(&q);
+                        int step = (cp < 0x80 || cp == 0x00B0) ? 8 : 17;
+                        if (used + step > avail) { q = before; break; }
+                        used += step;
+                    }
+                    int len = (int)(q - start);
+                    if (len <= 0) { break; }
+                    if (len > (int)sizeof(lines[0]) - 1) { len = (int)sizeof(lines[0]) - 1; }
+                    memcpy(lines[nl], start, (size_t)len);
+                    lines[nl][len] = '\0';
+                    nl++;
+                }
+                for (int i = 0; i < nl; i++) {
+                    int w = text_w(lines[i]);
+                    text(lines[i], (ESL_W - w) / 2, y + i * 18, INK_BLACK);
+                }
+                y += nl * 18;
             }
-            y += 18;
         }
-        if ((s_opts & ESL_OPT_WEATHER) && tw.weather_valid) {
-            /* 天气词 + 温度 + 湿度：太长就逐字削减天气词，保证整行不越界 */
+        if ((s_opts & ESL_OPT_WEATHER) && tw.weather_valid && y <= 107) {
+            /* 天气词 + 温度 + 湿度：太长就逐字削减天气词，保证整行不越界。
+               y<=107 保证 16px 行底不超过 123（底部黑边从 124 起）；
+               一言折两行后 y 会到 110，此时空间不足就跳过天气行，避免压边。 */
             const char *d = (tw.desc && tw.desc[0]) ? tw.desc : time_weather_wmo_text(tw.code);
             char line[96], dcut[24];
             int dn = 8;
@@ -1163,7 +1177,9 @@ static void draw_info(void)
         if ((s_opts & ESL_OPT_SUN) && tw.daily_valid && tw.sunrise[0]) {
             snprintf(buf, sizeof(buf), "日出%s 日落%s", tw.sunrise, tw.sunset);
             int w = text12_w(buf);
-            text12(buf, (ESL_W - w) / 2, y, INK_BLACK);
+            int sy = y;
+            if (sy > 110) { sy = 110; }   /* 12px 高：110..121，避开底部黑边(124) */
+            text12(buf, (ESL_W - w) / 2, sy, INK_BLACK);
         }
         return;
     }
@@ -1183,7 +1199,7 @@ static void draw_info(void)
 
     if (tw.time_valid) {
         for (int week = 0; week < 3; week++) {
-            int yb = y0 + 22 + week * 22 + 2;
+            int yb = y0 + 22 + week * 20 + 2;   /* 行距 20：三周 66/86/106，末行 106..121 不压底部黑边(124) */
             int delta0 = (week - 1) * 7 - wdi;
             for (int d = 0; d < 7; d++) {
                 int yy = tw.year, mm = tw.month, dd = tw.day;
@@ -1227,7 +1243,8 @@ static void draw_info(void)
     {
         const int px0 = 172;              /* 面板左边界（日历 7 列 x24 到 170） */
         const int py0 = 42;
-        const int pw = ESL_W - px0;   /* 124 */       /* 面板宽度 124 */
+        const int pw = ESL_W - px0;   /* 124 */
+        const int pw_use = (ESL_W - 4) - px0;   /* 120：扣掉右侧 4px 黑边后的可用宽度 */
 
         /* 细竖线，把日历和天气分开 */
         for (int y = py0; y < ESL_H - 2; y++) {
@@ -1324,7 +1341,7 @@ static void draw_info(void)
                     snprintf(s2, sizeof(s2), "日落--:--");
                 }
                 int w1 = text12_w(s1), w2 = text12_w(s2);
-                if (w1 + w2 + 2 > pw) {
+                if (w1 + w2 + 2 > pw_use) {
                     /* 还是太宽：标签缩成一个字，保证不撞边 */
                     if (ok1) {
                         snprintf(s1, sizeof(s1), "升%d:%02d", sh, sm);
@@ -1339,12 +1356,17 @@ static void draw_info(void)
                     w1 = text12_w(s1);
                     w2 = text12_w(s2);
                 }
-                int x1 = px0 + (pw - (w1 + w2 + 2)) / 2;
+                /* 用 pw_use（已扣掉右侧 4px 黑边）居中，否则会压到右黑边 */
+                int x1 = px0 + (pw_use - (w1 + w2 + 2)) / 2;
+                if (x1 + w1 + 2 + w2 > px0 + pw_use) {   /* 右边界保护 */
+                    x1 = px0 + pw_use - (w1 + w2 + 2);
+                }
                 if (x1 < px0 + 1) {
                     x1 = px0 + 1;
                 }
-                text12(s1, x1, py0 + 70, INK_BLACK);
-                text12(s2, x1 + w1 + 2, py0 + 70, INK_BLACK);
+                /* 上移 2px：行底 121，离底部黑边(124)留 2px 空隙 */
+                text12(s1, x1, py0 + 68, INK_BLACK);
+                text12(s2, x1 + w1 + 2, py0 + 68, INK_BLACK);
             }
             }
         } else {
