@@ -96,7 +96,7 @@ python -m esptool --chip esp32s3 -p COM5 -b 921600 write_flash 0x0 yingwang-v2.2
 细节见 [docs/固件与烧录.md](docs/固件与烧录.md)。
 
 **网页后台怎么开**：Windows 双击 `web\启动网页.cmd`（免安装），其他系统
-`python web/serve.py` 后打开 `http://127.0.0.1:8765`。见 [web/README.md](web/README.md)。
+板子自带网页服务：板子联网后，浏览器直接打开 `http://<板子IP>/` 即可配置、抓屏、OTA（不需要 USB 线，也不再需要本地 serve.py）。
 
 > 不想 clone 整个仓库：Release 里有单独的 **`yingwang-web-tool-v2.27.13.zip`**，
 > 解压后双击 `启动网页.cmd` 就能用。
@@ -137,7 +137,7 @@ python -m esptool --chip esp32s3 -p COM5 -b 921600 write_flash 0x0 yingwang-v2.2
 | [docs/固件与烧录.md](docs/固件与烧录.md) | 现成镜像 / 自己编译 / 四个分区怎么烧 |
 | [docs/每日登录.md](docs/每日登录.md) | **每天几点登录**：06:00 定时、22:00–06:00 关网、失败退避，以及「6 点没登上」怎么查 |
 | [docs/串口命令.md](docs/串口命令.md) | 串口 / 网页后台能发哪些命令 |
-| [web/README.md](web/README.md) | USB 串口网页工具：看屏、改配置、传背景图、抓截图 |
+| （已移除） | USB 串口网页工具已删除，改用板子自带网页 `http://<板子IP>/` |
 | [docs/功能巡检.md](docs/功能巡检.md) | 全功能巡检结论（含 WiFi 掉线观察项） |
 | [docs/代码审查.md](docs/代码审查.md) | 扫描功能的审查结论、已修/未修问题 |
 | [docs/追踪标签.md](docs/追踪标签.md) | **扫描页怎么用**，以及怎么加新厂商指纹（含原始载荷分析） |

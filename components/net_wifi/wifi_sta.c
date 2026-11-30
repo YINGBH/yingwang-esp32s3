@@ -12,6 +12,7 @@
 #include "lwip/inet.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
+#include "freertos/task.h"
 
 static const char *TAG = "wifi";
 static void apply_dns_only(void);   /* 前置声明 */
@@ -32,6 +33,7 @@ static volatile bool s_connecting;
 static esp_timer_handle_t s_recon_tmo;     /* 退避重连定时器 */
 static char s_ssid[33];
 static volatile bool s_connected;
+static volatile bool s_paused = false;   /* 主动扫描期间暂停自动重连 */
 static bool s_wifi_inited = false;
 static volatile int s_last_reason = -1;    /* 最近一次断连 reason，0 = 连着 */
 static volatile int64_t s_connect_ms = 0;  /* 最近一次发起 connect 的时刻 */
@@ -153,6 +155,9 @@ static void apply_dns_only(void)
 static void recon_cb(void *arg)
 {
     (void) arg;
+    if (s_paused) {
+        return;
+    }
     /* 定时器触发时若已经有一路连接在进行，别再 connect：
        两次 connect 撞车（尤其 reason=203）会互相打断关联，
        表现为"第 13 次重连"越敲越被 AP 限流。 */
@@ -212,6 +217,11 @@ static void event_handler(void *arg, esp_event_base_t base,
         }
 
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        if (s_paused) {          /* 主动扫描期间的断开：不重连、不计失败次数 */
+            s_connected = false;
+            s_connecting = false;
+            return;
+        }
         wifi_event_sta_disconnected_t *e = (wifi_event_sta_disconnected_t *) data;
         s_connected = false;
         s_connecting = false;
@@ -315,6 +325,8 @@ esp_err_t wifi_sta_start(const char *ssid, const char *password)
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &cfg));
     ensure_recon_timer();      /* 必须先建好，否则断开时没有退避 */
     ESP_ERROR_CHECK(esp_wifi_start());
+    esp_wifi_set_ps(WIFI_PS_NONE);   /* 关键：关模组省电，否则握手阶段射频打盹丢包 → reason=15 */
+    esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);   /* 拥挤 2.4G 强制 20MHz，减少同频/邻频干扰 */
 
     ESP_LOGI(TAG, "开始连接 %s", ssid);
     return ESP_OK;
@@ -407,7 +419,7 @@ esp_err_t wifi_sta_reload(const char *ssid, const char *password)
     if (password) {
         strlcpy((char *) cfg.sta.password, password, sizeof(cfg.sta.password));
     }
-    cfg.sta.threshold.authmode = (password && password[0])
+    cfg.sta.threshold.authmode = password && password[0]
                                      ? WIFI_AUTH_WPA2_PSK
                                      : WIFI_AUTH_OPEN;
 
@@ -521,6 +533,51 @@ int8_t wifi_sta_target_rssi(const char *ssid)
     s_scan_rssi = best;
     strlcpy(s_scan_ssid, ssid, sizeof(s_scan_ssid));
     return best;
+}
+
+esp_err_t wifi_sta_scan_all(wifi_ap_record_t *out, uint16_t max, uint16_t *total)
+{
+    if (total != NULL) {
+        *total = 0;
+    }
+    s_paused = true;                 /* 压住自动重连，避免扫描时 STA 处于 connecting */
+    if (s_recon_tmo) {
+        esp_timer_stop(s_recon_tmo);
+    }
+    s_connecting = false;
+    esp_wifi_disconnect();
+    vTaskDelay(pdMS_TO_TICKS(300));
+
+    wifi_scan_config_t cfg = { 0 };
+    cfg.show_hidden = true;
+    esp_err_t err = ESP_FAIL;
+    for (int i = 0; i < 6; i++) {
+        err = esp_wifi_scan_start(&cfg, true);
+        if (err == ESP_OK) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(400));
+    }
+    if (err == ESP_OK) {
+        uint16_t n = 0;
+        esp_wifi_scan_get_ap_num(&n);
+        if (total != NULL) {
+            *total = n;
+        }
+        if (n > max) {
+            n = max;
+        }
+        if (n > 0 && out != NULL) {
+            esp_wifi_scan_get_ap_records(&n, out);
+        }
+    }
+
+    s_paused = false;                /* 恢复自动重连 */
+    if (!s_connected) {
+        start_connect();
+        esp_wifi_connect();
+    }
+    return err;
 }
 
 int wifi_sta_last_reason(void)

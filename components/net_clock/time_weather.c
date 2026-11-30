@@ -127,7 +127,7 @@ static bool fetch_weather(void)
 /* TLS 握手要的是"连续"内存，不是总空闲。
    真机实测：空闲 66K 但最大块只剩 31K 时握手必 EAGAIN。
    看门狗/ESL 推送都已经改用 largest_free_block，这里不能再落后。 */
-#define TLS_MIN_CONTIG 35000   /* 低于此值不发 HTTPS/HTTP TLS 握手 */
+#define TLS_MIN_CONTIG 30000   /* 低于此值不发 HTTPS/HTTP TLS 握手 */
 
     size_t block_int = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
     if (block_int < TLS_MIN_CONTIG) {
@@ -468,6 +468,12 @@ void time_weather_tls_unlock(void)
     }
 }
 
+static volatile bool s_tw_paused = false;
+void time_weather_set_paused(bool on)
+{
+    s_tw_paused = on;
+}
+
 static void clock_task(void *arg)
 {
     (void) arg;
@@ -510,6 +516,12 @@ static void clock_task(void *arg)
            2) 每天 8 点（还没拉过）
            3) 8 点那次失败，5 分钟重试（最多 6 次）
            4) 手动 time_weather_refresh() */
+
+        if (s_tw_paused) {               /* 网页专注模式：时间照走，只停联网拉取 */
+            s_tw.fetching = false;
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            continue;
+        }
         bool due = false;
         (void) last_yday;
         if (first) {

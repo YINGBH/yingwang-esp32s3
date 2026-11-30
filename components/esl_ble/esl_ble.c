@@ -46,6 +46,8 @@
 #include "calendar.h"
 #include "esl_font.h"
 #include "time_weather.h"
+#include "config_store.h"
+#include "font_cjk.h"
 
 /* 连接失败自动重试计数 */
 static int s_retry;
@@ -315,24 +317,35 @@ static uint16_t next_cp(const char **p)
     return cp;
 }
 
-static const uint8_t *glyph16(uint16_t cp)
+/* 汉字统一查 font_shared（与 LCD 同一份，6964 字，按码点升序） */
+static int esl_cp_index(uint16_t cp)
 {
-    for (int i = 0; i < FONT16_COUNT; i++) {
-        if (font16x16[i].cp == cp) {
-            return font16x16[i].bmp;
+    int lo = 0, hi = FONT_CJK_SHARED_COUNT - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        uint16_t v = (uint16_t) font_cjk_shared_cp[mid];
+        if (v == cp) {
+            return mid;
+        }
+        if (v < cp) {
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
         }
     }
-    return NULL;
+    return -1;
 }
 
-static const uint8_t *glyph12(uint16_t cp)
+static const uint16_t *glyph16(uint16_t cp)
 {
-    for (int i = 0; i < FONT12_COUNT; i++) {
-        if (font12x12[i].cp == cp) {
-            return font12x12[i].bmp;
-        }
-    }
-    return NULL;
+    int i = esl_cp_index(cp);
+    return i >= 0 ? &font_cjk16_shared[i * FONT_CJK16_ROWS] : NULL;
+}
+
+static const uint16_t *glyph12(uint16_t cp)
+{
+    int i = esl_cp_index(cp);
+    return i >= 0 ? &font_cjk12_shared[i * FONT_CJK12_ROWS] : NULL;
 }
 
 static inline void ink_at(int x, int y, int ink)
@@ -393,12 +406,12 @@ static int draw16(int x, int y, uint16_t cp, int ink)
         }
         return 8;
     }
-    const uint8_t *g = glyph16(cp);
+    const uint16_t *g = glyph16(cp);
     if (g == NULL) {
         return draw8(x, y, '?', ink) * 2;
     }
     for (int r = 0; r < 16; r++) {
-        uint16_t row = ((uint16_t) g[r * 2] << 8) | g[r * 2 + 1];
+        uint16_t row = g[r];
         for (int c = 0; c < 16; c++) {
             if (row & (0x8000 >> c)) {
                 ink_at(x + c, y + r, ink);
@@ -422,12 +435,12 @@ static int draw12(int x, int y, uint16_t cp, int ink)
         }
         return 8;
     }
-    const uint8_t *g = glyph12(cp);
+    const uint16_t *g = glyph12(cp);
     if (g == NULL) {
         return draw8(x, y, '?', ink);
     }
     for (int r = 0; r < 12; r++) {
-        uint16_t row = ((uint16_t) g[r * 2] << 8) | g[r * 2 + 1];
+        uint16_t row = g[r];
         for (int c = 0; c < 12; c++) {
             if (row & (0x8000 >> c)) {
                 ink_at(x + c, y + r, ink);
@@ -440,12 +453,12 @@ static int draw12(int x, int y, uint16_t cp, int ink)
 /* 放大绘制：16x16 汉字点阵按 scale 倍放大（temp 用 2 倍数码牌效果） */
 static int draw16_big(int x, int y, uint16_t cp, int ink, int scale)
 {
-    const uint8_t *g = glyph16(cp);
+    const uint16_t *g = glyph16(cp);
     if (g == NULL) {
         return 16 * scale;
     }
     for (int r = 0; r < 16; r++) {
-        uint16_t row = ((uint16_t) g[r * 2] << 8) | g[r * 2 + 1];
+        uint16_t row = g[r];
         for (int c = 0; c < 16; c++) {
             if (row & (0x8000 >> c)) {
                 for (int dy = 0; dy < scale; dy++) {
@@ -497,7 +510,7 @@ static int text_w(const char *s)
     const char *p = s;
     while (*p) {
         uint16_t cp = next_cp(&p);
-        w += (cp < 0x80 || cp == 0x00B0) ? 8 : 16;
+        w += (cp < 0x80 || cp == 0x00B0) ? 8 : 17;
     }
     return w;
 }
@@ -508,7 +521,7 @@ static int text(const char *s, int x, int y, int ink)
     while (*p) {
         uint16_t cp = next_cp(&p);
         x += (cp < 0x80) ? draw8(x, y, (uint8_t) cp, ink)
-                         : draw16(x, y, cp, ink);
+                         : (cp == 0x00B0 ? draw16(x, y, cp, ink) : draw16(x, y, cp, ink) + 1);
     }
     return x;
 }
@@ -524,7 +537,7 @@ static int text12_w(const char *s)
     const char *p = s;
     while (*p) {
         uint16_t cp = next_cp(&p);
-        w += (cp < 0x80 || cp == 0x00B0) ? 8 : 12;
+        w += (cp < 0x80 || cp == 0x00B0) ? 8 : 13;
     }
     return w;
 }
@@ -535,7 +548,7 @@ static void text12(const char *s, int x, int y, int ink)
     while (*p) {
         uint16_t cp = next_cp(&p);
         x += (cp < 0x80) ? draw8s(x, y, (uint8_t) cp, ink)
-                         : draw12(x, y, cp, ink);
+                         : (cp == 0x00B0 ? draw12(x, y, cp, ink) : draw12(x, y, cp, ink) + 1);
     }
 }
 
@@ -903,6 +916,64 @@ const char *esl_ble_ui_text(void)
 
 /* 大字日期（16px 字模放大 2 倍）
    价签一天只刷一次，显示时间会一直停在推送那一刻 → 改成日期更实在 */
+/* DDL 倒计时：目标日期（今年，已过按明年）距今天数 */
+static int esl_ddl_days(int mm, int dd)
+{
+    if (mm < 1 || mm > 12 || dd < 1 || dd > 31) {
+        return -1;
+    }
+    time_t now = time(NULL);
+    struct tm t;
+    localtime_r(&now, &t);
+    if (t.tm_year < 120) {
+        return -1;
+    }
+    struct tm today = t;
+    today.tm_hour = 0;
+    today.tm_min = 0;
+    today.tm_sec = 0;
+    struct tm tgt = { 0 };
+    tgt.tm_year = t.tm_year;
+    tgt.tm_mon = mm - 1;
+    tgt.tm_mday = dd;
+    tgt.tm_hour = 12;
+    time_t tn = mktime(&today);
+    time_t tt = mktime(&tgt);
+    if (tt < tn) {               /* 今年已过：按明年算 */
+        tgt.tm_year++;
+        tt = mktime(&tgt);
+    }
+    if (tt < tn) {
+        return -1;
+    }
+    return (int) ((tt - tn + 43200) / 86400);
+}
+
+/* 最近的一条 DDL：返回天数（<0 = 没设置），name 输出名称 */
+static int __attribute__((unused)) esl_nearest_ddl(char *name, size_t cap)
+{
+    app_settings_t cfg;
+    config_store_snapshot(&cfg);
+    int best = -1, idx = -1;
+    for (int i = 0; i < 3; i++) {
+        if (cfg.ddl_md[i] == 0) {
+            continue;
+        }
+        int d = esl_ddl_days(cfg.ddl_md[i] / 100, cfg.ddl_md[i] % 100);
+        if (d < 0) {
+            continue;
+        }
+        if (best < 0 || d < best) {
+            best = d;
+            idx = i;
+        }
+    }
+    if (idx >= 0) {
+        snprintf(name, cap, "%s", cfg.ddl_name[idx][0] ? cfg.ddl_name[idx] : "DDL");
+    }
+    return best;
+}
+
 static void draw_big_date(int y)
 {
     time_weather_t tw;
@@ -1056,7 +1127,7 @@ static void draw_info(void)
                 while (*q && k < sizeof(clipped) - 4) {
                     const char *before = q;
                     uint16_t cp = next_cp(&q);
-                    int step = (cp < 0x80 || cp == 0x00B0) ? 8 : 16;
+                    int step = (cp < 0x80 || cp == 0x00B0) ? 8 : 17;
                     if (used + step > ESL_W - 8) {
                         break;
                     }

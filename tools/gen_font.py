@@ -165,22 +165,10 @@ def main():
     for code in range(32, 127):
         ascii_rows.extend(render_glyph(ascii_font, chr(code), ASCII_W, ASCII_H, baseline=True))
 
-    # ---- 汉字 ----
-    seen = collect_cjk()
-    for ch in collect_extra_text():
-        if ch not in seen:
-            seen.append(ch)
-    if not seen:
-        print("[警告] 源码里没扫到中文，界面会是空白")
-
-    # 温度单位要 "°C"：° 不在汉字区，单独补一个（按 CJK 宽度、画在顶端做上标）
-    for ch in "°":
-        if ch not in seen:
-            seen.append(ch)
-
+    # 汉字已统一到 components/font_shared（LCD 与墨水屏共用 6963 字），
+    # 这里只生成 ASCII，避免两套字库不一致。
+    seen = []
     cjk_rows = []
-    for ch in seen:
-        cjk_rows.extend(render_glyph(cjk_font, ch, CJK_W, CJK_H, top=(ch == "°")))
 
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
 
@@ -212,12 +200,13 @@ def main():
     lines.append(emit_bytes(ascii_rows))
     lines.append("};")
     lines.append("")
-    lines.append("/* 汉字按 FONT_CJK_CHARS 的顺序排列，每字 {CJK_H} 行 */")
-    lines.append("static const uint16_t font_cjk_bits[] = {")
-    lines.append(emit_bytes(cjk_rows))
-    lines.append("};")
-    lines.append("")
-    lines.append("static const char *font_cjk_chars = \"" + "".join(seen) + "\";")
+    if seen:
+        lines.append("/* 汉字按 FONT_CJK_CHARS 的顺序排列，每字 {CJK_H} 行 */")
+        lines.append("static const uint16_t font_cjk_bits[] = {")
+        lines.append(emit_bytes(cjk_rows))
+        lines.append("};")
+        lines.append("")
+        lines.append("static const char *font_cjk_chars = \"" + "".join(seen) + "\";")
     lines.append("")
 
     with open(OUT, "w", encoding="utf-8", newline="\n") as f:

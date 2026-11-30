@@ -64,6 +64,8 @@ void esl_ble_draw_test_pattern(void);
 #include "portal_client.h"
 #include "stats.h"
 #include "esp_app_desc.h"
+#include "esp_ota_ops.h"
+#include "esp_wifi.h"
 #include "bsp_display.h"
 #include "bsp_display.h"
 #include "config_store.h"
@@ -198,6 +200,21 @@ static void send_status(void)
         snprintf(bd, sizeof(bd), "%02d-%02d",
                  (cfg.birthday / 100) % 100, cfg.birthday % 100);
         cJSON_AddStringToObject(root, "birthday", bd);
+    }
+    {
+        cJSON *ddl = cJSON_AddArrayToObject(root, "ddl");
+        for (int i = 0; i < 3; i++) {
+            char t[24] = "";
+            if (cfg.ddl_md[i] != 0) {
+                snprintf(t, sizeof(t), "%s %02d-%02d", cfg.ddl_name[i],
+                         cfg.ddl_md[i] / 100, cfg.ddl_md[i] % 100);
+            }
+            cJSON_AddItemToArray(ddl, cJSON_CreateString(t));
+        }
+        cJSON *tt = cJSON_AddArrayToObject(root, "tt");
+        for (int i = 0; i < 7; i++) {
+            cJSON_AddItemToArray(tt, cJSON_CreateString(cfg.tt_line[i]));
+        }
     }
 
     /* 闹钟：网页要显示当前设置 */
@@ -493,7 +510,58 @@ static void do_set(char *kv)
         if (v < 0) v = 0;
         if (v > 100) v = 100;
         cfg.off_bright = (uint8_t) v;
-    } else if (strcmp(key, "night_lite") == 0) {
+    } else if (strncmp(key, "ddl", 3) == 0 && key[3] >= '1' && key[3] <= '3' && key[4] == '\0') {
+            /* DDL 倒计时：ddl1/ddl2/ddl3 = 名称:MM-DD，空值 = 清除 */
+            int i = key[3] - '1';
+            cfg.ddl_name[i][0] = '\0';
+            cfg.ddl_md[i] = 0;
+            if (val[0] != '\0') {
+                const char *colon = strrchr(val, ':');
+                int mm = 0, dd = 0;
+                if (colon == NULL || sscanf(colon + 1, "%d-%d", &mm, &dd) != 2 ||
+                    mm < 1 || mm > 12 || dd < 1 || dd > 31) {
+                    reply_err("格式 名称:MM-DD");
+                    return;
+                }
+                size_t nlen = (size_t) (colon - val);
+                if (nlen > sizeof(cfg.ddl_name[i]) - 1) {
+                    nlen = sizeof(cfg.ddl_name[i]) - 1;
+                }
+                memcpy(cfg.ddl_name[i], val, nlen);
+                cfg.ddl_name[i][nlen] = '\0';
+                cfg.ddl_md[i] = (uint16_t) (mm * 100 + dd);
+            }
+            cfg.ddl_valid = 1;
+            ESP_LOGI(TAG, "DDL%d: %s %02d-%02d", i + 1, cfg.ddl_name[i],
+                     cfg.ddl_md[i] / 100, cfg.ddl_md[i] % 100);
+        } else if (strncmp(key, "tt", 2) == 0 && key[2] >= '1' && key[2] <= '7' && key[3] == '\0') {
+            /* 课表：tt1..tt7（周一到周日）= "08:00-09:40 高数 A101|10:00-11:40 英语 B202" */
+            int d = key[2] - '1';
+            snprintf(cfg.tt_line[d], sizeof(cfg.tt_line[d]), "%s", val);
+            cfg.tt_valid = 1;
+            ESP_LOGI(TAG, "课表%d: %s", d + 1, cfg.tt_line[d]);
+        } else if (strncmp(key, "wifi", 4) == 0 && (key[4] == '2' || key[4] == '3') && key[5] == '\0') {
+            /* 备用 WiFi：SET wifi2=SSID,密码（空值 = 清除） */
+            int i = key[4] - '0';
+            char *ssid = (i == 2) ? cfg.wifi_ssid2 : cfg.wifi_ssid3;
+            char *pass = (i == 2) ? cfg.wifi_pass2 : cfg.wifi_pass3;
+            size_t scap = (i == 2) ? sizeof(cfg.wifi_ssid2) : sizeof(cfg.wifi_ssid3);
+            size_t pcap = (i == 2) ? sizeof(cfg.wifi_pass2) : sizeof(cfg.wifi_pass3);
+            ssid[0] = '\0';
+            pass[0] = '\0';
+            if (val[0] != '\0') {
+                const char *comma = strchr(val, ',');
+                size_t slen = comma ? (size_t) (comma - val) : strlen(val);
+                if (slen >= scap) slen = scap - 1;
+                memcpy(ssid, val, slen);
+                ssid[slen] = '\0';
+                if (comma) {
+                    snprintf(pass, pcap, "%s", comma + 1);
+                }
+            }
+            cfg.wifi_alt_valid = (cfg.wifi_ssid2[0] || cfg.wifi_ssid3[0]) ? 1 : 0;
+            ESP_LOGI(TAG, "备用 WiFi%d: %.3s***", i, ssid);
+        } else if (strcmp(key, "night_lite") == 0) {
         /* 1 = 夜间关 WiFi 时亮度 10 + 只显示 HH:MM（默认）；0 = 保持原来的时钟页 */
         cfg.night_lite = (uint8_t) (atoi(val) != 0);
         cfg.night_lite_valid = 1;
@@ -1134,6 +1202,25 @@ static void cli_task(void *arg)
                     fflush(stdout);
                 }
             }
+        } else if (strcmp(line, "WIFISCAN") == 0) {
+            wifi_ap_record_t aps[24];
+            uint16_t total = 0;
+            esp_err_t serr = wifi_sta_scan_all(aps, 24, &total);
+            if (serr != ESP_OK) {
+                printf("@{\"ok\":false,\"err\":\"scan\",\"code\":%d}\n", (int) serr);
+                fflush(stdout);
+                continue;
+            }
+            uint16_t n = total > 24 ? 24 : total;
+            printf("@{\"ok\":true,\"n\":%u,\"total\":%u}\n", (unsigned) n, (unsigned) total);
+            for (int i = 0; i < n; i++) {
+                printf("@AP ch=%d 2nd=%d rssi=%d auth=%d pair=%d grp=%d b=%d g=%d n=%d ax=%d wps=%d %s\n",
+                       aps[i].primary, (int) aps[i].second, aps[i].rssi, (int) aps[i].authmode,
+                       (int) aps[i].pairwise_cipher, (int) aps[i].group_cipher,
+                       aps[i].phy_11b, aps[i].phy_11g, aps[i].phy_11n, aps[i].phy_11ax,
+                       aps[i].wps, (char *) aps[i].ssid);
+            }
+            fflush(stdout);
         } else if (strcmp(line, "NOISE") == 0) {
             ui_noise_test();
             reply_ok();
@@ -1218,6 +1305,67 @@ static void cli_task(void *arg)
             printf("@{\"ok\":%s}\n", e == ESP_OK ? "true" : "false");
             fflush(stdout);
 
+        } else if (strncmp(line, "OTA ", 4) == 0) {
+            /* 网页 OTA：OTA <字节数> 后紧跟裸 app.bin；写完切启动分区并重启 */
+            size_t total = (size_t) atoi(line + 4);
+            const esp_partition_t *part = esp_ota_get_next_update_partition(NULL);
+            if (part == NULL || total < 1024 || total > part->size) {
+                reply_err("ota_part");
+                continue;
+            }
+            esp_ota_handle_t h = 0;
+            if (esp_ota_begin(part, total, &h) != ESP_OK) {
+                reply_err("ota_begin");
+                continue;
+            }
+            printf("@{\"ok\":true,\"ota\":\"start\",\"size\":%u}\n", (unsigned) total);
+            fflush(stdout);
+
+            static uint8_t obuf[4096];
+            size_t off = 0;
+            esp_err_t werr = ESP_OK;
+            int last_pct = -10;
+            if (s_bg_guard) {
+                esp_timer_start_once(s_bg_guard, 180LL * 1000 * 1000);   /* 3 分钟没传完就重启自愈 */
+            }
+            while (off < total) {
+                size_t want = total - off;
+                if (want > sizeof(obuf)) {
+                    want = sizeof(obuf);
+                }
+                size_t got = fread(obuf, 1, want, stdin);
+                if (got == 0) {
+                    werr = ESP_FAIL;
+                    break;
+                }
+                if (esp_ota_write(h, obuf, got) != ESP_OK) {
+                    werr = ESP_FAIL;
+                    break;
+                }
+                off += got;
+                int pct = (int) (off * 100 / total);
+                if (pct / 10 != last_pct / 10) {
+                    last_pct = pct;
+                    printf("@OTA %d\n", pct);
+                    fflush(stdout);
+                }
+            }
+            if (s_bg_guard) {
+                esp_timer_stop(s_bg_guard);
+            }
+            if (werr == ESP_OK && off == total &&
+                esp_ota_end(h) == ESP_OK &&
+                esp_ota_set_boot_partition(part) == ESP_OK) {
+                ESP_LOGI(TAG, "OTA 完成（%u 字节），2 秒后重启", (unsigned) total);
+                printf("@{\"ok\":true,\"ota\":\"done\"}\n");
+                fflush(stdout);
+                vTaskDelay(pdMS_TO_TICKS(2000));
+                esp_restart();
+            } else {
+                esp_ota_abort(h);
+                ESP_LOGE(TAG, "OTA 失败：写入 %u/%u", (unsigned) off, (unsigned) total);
+                reply_err("ota_fail");
+            }
         } else if (strncmp(line, "BGR ", 4) == 0) {
             /* 原始二进制上传：BGR <字节数> 之后紧跟裸数据，不再走 base64，
                115200 字节在 115200 波特率下约 10 秒 */

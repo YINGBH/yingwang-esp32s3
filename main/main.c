@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 联通校园宽带自动登录 · ESP32-S3（Nologo 星智 1.54 寸屏）
  *
  * 全本地运行：WiFi → 探测劫持 → 抓 AC 参数 → 取验证码 → 本地识别
@@ -55,6 +55,7 @@
 #include "app_state.h"
 #include "config_store.h"
 #include "esl_ble.h"
+#include "webui.h"
 #include "screen_bg.h"
 #include "calendar.h"
 #include "lunar.h"
@@ -88,7 +89,11 @@ typedef enum {
     SC_TRACKER,          /* 扫描页：手动扫一次 BLE 追踪标签 */
     SC_WEATHER,          /* 天气页：当前天气 + 3 天预报 */
     SC_QR,               /* 二维码页：WiFi / 仓库，短按 BOOT 切换 */
-    
+    SC_WEB,              /* 网页页：长按 BOOT 启停板载网页，启动后暂停其它后台 */
+    /* DDL / 课表已弃用：保留枚举只为旧数据兼容，不进翻页循环、不可跳转 */
+    SC_DDL,
+    SC_TT,
+
     SC_MODEL,            /* 验证码模型信息：不进翻页循环，只能状态页长按 BOOT 进 */
     SC_CAPTCHA,          /* 不是可循环页面，登录时临时占用 */
     SC_ALARM,            /* 闹钟响铃页：不进翻页循环 */
@@ -97,12 +102,13 @@ typedef enum {
 
 /* UP/DOWN 只在前面这几屏之间循环（不含模型页和验证码页）。
    模型页是"隐藏页"，只从状态页长按 BOOT 进入。 */
-#define SC_CYCLABLE SC_MODEL
+#define SC_CYCLABLE SC_DDL
 
 /* 跨任务共享，都是单字节/单字写入，不需要锁 */
 static volatile int      s_state = ST_BOOT;
 static int64_t now_ms(void);            /* 前置声明 */
 static volatile int      s_screen = SC_CLOCK;
+static volatile bool     s_web_mode = false;   /* 网页专注模式：暂停其它后台，只留 WiFi+网页 */
 static bool               s_stats_drawn = false;
 /* 按键推送倒计时：0 = 没有待执行的推送，否则到点再推 */
 static int64_t           s_esl_push_at_ms = 0;
@@ -1370,8 +1376,13 @@ static void render_weather(void)
 
     /* 右上：温度 + 描述 + 湿度 */
     if (tw.weather_valid) {
-        snprintf(buf, sizeof(buf), "%d°C", tw.temp_c);
+        snprintf(buf, sizeof(buf), "%d", tw.temp_c);
         bsp_display_text(58, 34, buf, WFG, -1, 3);
+        {
+            /* 度数单位单独用小字放右上角：避免 ° 跟着 3 倍放大飘到数字上方 */
+            int nw3 = bsp_display_text_width(buf, 3);
+            bsp_display_text(58 + nw3 + 2, 36, "°C", WFG, -1, 1);
+        }
         const char *d = (tw.desc && tw.desc[0]) ? tw.desc : time_weather_wmo_text(tw.code);
         /* 右侧只剩 78px：2 字能放大，更长的退回 1 倍并按宽度截断 */
         char dbuf[32];
@@ -1457,8 +1468,12 @@ static void render_qr(void)
         } else {
             snprintf(text, sizeof(text), "WIFI:T:nopass;S:%s;;", ssid);
         }
-    } else {
+    } else if (s_qr_mode == 1) {
         snprintf(text, sizeof(text), "https://github.com/YINGBH/yingwang-esp32s3");
+    } else {
+        /* 第三档：直接打开板载网页，手机扫码即用，不用记 IP */
+        const char *ip = wifi_sta_ip();
+        snprintf(text, sizeof(text), "http://%s/", (ip != NULL && ip[0] != '\0') ? ip : "192.168.1.1");
     }
 
     bool ok = qrcodegen_encodeText(text, tmp, qr, qrcodegen_Ecc_MEDIUM,
@@ -1489,8 +1504,224 @@ static void render_qr(void)
     }
 
     const char *hint = (s_qr_mode == 0) ? "扫码连 WiFi    按 BOOT 切换"
-                                        : "GitHub 仓库    按 BOOT 切换";
+                      : (s_qr_mode == 1) ? "GitHub 仓库    按 BOOT 切换"
+                      : "扫码打开板子网页    按 BOOT 切换";
     bsp_display_text(8, 222, hint, 0x0000, -1, 1);
+}
+
+/* ---------------------------------------------------------------- DDL 倒计时 */
+/* 目标日期（今年；已过就按明年算）距今天还有几天 */
+static int ddl_days_left(int mm, int dd)
+{
+    if (mm < 1 || mm > 12 || dd < 1 || dd > 31) {
+        return -1;
+    }
+    time_t now = time(NULL);
+    struct tm t;
+    localtime_r(&now, &t);
+    if (t.tm_year < 120) {
+        return -1;
+    }
+    struct tm today = t;
+    today.tm_hour = 0;
+    today.tm_min = 0;
+    today.tm_sec = 0;
+    struct tm tgt = { 0 };
+    tgt.tm_year = t.tm_year;
+    tgt.tm_mon = mm - 1;
+    tgt.tm_mday = dd;
+    tgt.tm_hour = 12;            /* 中午算，避开零点/DST 边界 */
+    time_t tn = mktime(&today);
+    time_t tt = mktime(&tgt);
+    if (tt < tn) {               /* 今年已过：按明年算 */
+        tgt.tm_year++;
+        tt = mktime(&tgt);
+    }
+    if (tt < tn) {
+        return -1;
+    }
+    return (int) ((tt - tn + 43200) / 86400);
+}
+
+static void render_ddl(void)
+{
+    draw_header("DDL", s_state);
+
+    app_settings_t cfg;
+    config_store_snapshot(&cfg);
+
+    int shown = 0;
+    for (int i = 0; i < 3; i++) {
+        if (cfg.ddl_md[i] == 0) {
+            continue;
+        }
+        int mm = cfg.ddl_md[i] / 100;
+        int dd = cfg.ddl_md[i] % 100;
+        int days = ddl_days_left(mm, dd);
+        int y = 32 + shown * 64;
+
+        char nm[20], ncut[20];
+        snprintf(nm, sizeof(nm), "%s", cfg.ddl_name[i][0] ? cfg.ddl_name[i] : "DDL");
+        text_clip_px(nm, ncut, sizeof(ncut), 96, 1);
+        bsp_display_text(10, y, ncut, TH_FG, -1, 1);
+
+        char buf[24];
+        if (days < 0) {
+            snprintf(buf, sizeof(buf), "--");
+        } else if (days == 0) {
+            snprintf(buf, sizeof(buf), "今天");
+        } else {
+            snprintf(buf, sizeof(buf), "%d", days);
+        }
+        bsp_display_text(10, y + 16, buf, days <= 7 ? TH_WARN : TH_ACCENT, -1, 2);
+        if (days > 0) {
+            int w = bsp_display_text_width(buf, 2);
+            bsp_display_text(10 + w + 4, y + 26, "天", TH_DIM, -1, 1);
+        }
+
+        snprintf(buf, sizeof(buf), "%02d-%02d", mm, dd);
+        bsp_display_text(150, y + 2, buf, TH_DIM, -1, 1);
+        if (days >= 0) {
+            int left = days > 365 ? 365 : days;
+            int w = 80 * (365 - left) / 365;
+            bsp_display_fill_rect(150, y + 24, 80, 6, TH_DIM);
+            if (w > 0) {
+                bsp_display_fill_rect(150, y + 24, w, 6, days <= 7 ? TH_WARN : TH_ACCENT);
+            }
+        }
+        shown++;
+    }
+
+    if (shown == 0) {
+        bsp_display_text_center(88, "未设置 DDL", TH_DIM, -1, 1);
+        bsp_display_text_center(112, "网页：DDL 1 / 2 / 3", TH_DIM, -1, 1);
+        bsp_display_text_center(132, "或 SET ddl1=期末:01-15", TH_DIM, -1, 1);
+    }
+}
+
+/* ---------------------------------------------------------------- 课表 */
+typedef struct {
+    int sh, sm, eh, em;
+    char name[20];
+    char room[16];
+} tt_lesson_t;
+
+/* 解析一行课表："08:00-09:40 高数 A101|10:00-11:40 英语 B202" */
+static int tt_parse(const char *line, tt_lesson_t *out, int max)
+{
+    char buf[128];
+    snprintf(buf, sizeof(buf), "%s", line);
+    int n = 0;
+    char *save = NULL;
+    for (char *tok = strtok_r(buf, "|", &save); tok != NULL && n < max;
+         tok = strtok_r(NULL, "|", &save)) {
+        int sh = 0, sm = 0, eh = 0, em = 0;
+        char nm[24] = { 0 }, rm[20] = { 0 };
+        int got = sscanf(tok, " %d:%d-%d:%d %23s %19s", &sh, &sm, &eh, &em, nm, rm);
+        if (got < 4 || sh > 23 || sm > 59 || eh > 23 || em > 59) {
+            continue;
+        }
+        out[n].sh = sh;
+        out[n].sm = sm;
+        out[n].eh = eh;
+        out[n].em = em;
+        snprintf(out[n].name, sizeof(out[n].name), "%s", nm);
+        snprintf(out[n].room, sizeof(out[n].room), "%s", got >= 6 ? rm : "");
+        n++;
+    }
+    return n;
+}
+
+static void render_tt(void)
+{
+    draw_header("课表", s_state);
+
+    app_settings_t cfg;
+    config_store_snapshot(&cfg);
+
+    time_t now = time(NULL);
+    struct tm t;
+    localtime_r(&now, &t);
+    int wd = (t.tm_wday + 6) % 7;            /* 0 = 周一 */
+    static const char *WDN[] = { "一", "二", "三", "四", "五", "六", "日" };
+
+    if (t.tm_year >= 120) {
+        char head[16];
+        snprintf(head, sizeof(head), "周%s", WDN[wd]);
+        bsp_display_text(196, 4, head, TH_DIM, -1, 1);
+    }
+
+    if (t.tm_year < 120) {
+        bsp_display_text_center(100, "时间未同步", TH_DIM, -1, 1);
+        return;
+    }
+    if (cfg.tt_line[wd][0] == '\0') {
+        bsp_display_text_center(96, "今天没有课", TH_DIM, -1, 1);
+        bsp_display_text_center(120, "SET tt1=08:00-09:40 高数 A101", TH_DIM, -1, 1);
+        return;
+    }
+
+    tt_lesson_t ls[6];
+    int n = tt_parse(cfg.tt_line[wd], ls, 6);
+    if (n == 0) {
+        bsp_display_text_center(100, "课表格式不对", TH_WARN, -1, 1);
+        return;
+    }
+
+    int nowm = t.tm_hour * 60 + t.tm_min;
+    int y = 30;
+    int shown = 0;
+    for (int i = 0; i < n && shown < 4; i++, shown++) {
+        int sm = ls[i].sh * 60 + ls[i].sm;
+        int em = ls[i].eh * 60 + ls[i].em;
+        char buf[48];
+
+        snprintf(buf, sizeof(buf), "%02d:%02d", ls[i].sh, ls[i].sm);
+        bsp_display_text(10, y, buf, (nowm >= sm && nowm < em) ? TH_OK : TH_DIM, -1, 1);
+
+        snprintf(buf, sizeof(buf), "%s %s", ls[i].name, ls[i].room);
+        char lc[48];
+        text_clip_px(buf, lc, sizeof(lc), 150, 1);
+        bsp_display_text(58, y, lc, nowm >= em ? TH_DIM : TH_FG, -1, 1);
+
+        if (nowm >= sm && nowm < em) {
+            snprintf(buf, sizeof(buf), "上课中 · 还剩 %d 分", em - nowm);
+            bsp_display_text(58, y + 14, buf, TH_OK, -1, 1);
+        } else if (nowm < sm) {
+            snprintf(buf, sizeof(buf), "%d 分钟后", sm - nowm);
+            bsp_display_text(58, y + 14, buf, i == 0 ? TH_ACCENT : TH_DIM, -1, 1);
+        } else {
+            bsp_display_text(58, y + 14, "已结束", TH_DIM, -1, 1);
+        }
+        y += 46;
+    }
+}
+
+/* ---------------------------------------------------------------- 网页 */
+/* 网页页：长按 BOOT 启停板载网页；启动后暂停天气/日历/门户/墨水屏，只留 WiFi 与网页 */
+static void render_web(void)
+{
+    draw_header("网页", s_state);
+
+    const char *ip = wifi_sta_ip();
+    bool has_ip = (ip != NULL && ip[0] != '\0');
+
+    if (s_web_mode) {
+        bsp_display_text(10, 34, "网页服务：运行中", TH_OK, -1, 1);
+        bsp_display_text(10, 58, has_ip ? ip : "等待联网", TH_FG, -1, 2);
+        char url[40];
+        snprintf(url, sizeof(url), "http://%s/", has_ip ? ip : "?");
+        bsp_display_text(10, 90, url, TH_ACCENT, -1, 1);
+        bsp_display_text(10, 118, "其它后台已暂停：天气/日历/", TH_DIM, -1, 1);
+        bsp_display_text(10, 136, "门户/墨水屏，只留 WiFi 与网页", TH_DIM, -1, 1);
+        bsp_display_text(10, 168, "长按 BOOT 关闭网页", TH_WARN, -1, 1);
+    } else {
+        bsp_display_text(10, 40, "网页服务：未启动", TH_DIM, -1, 1);
+        bsp_display_text(10, 64, has_ip ? ip : "等待联网", TH_FG, -1, 2);
+        bsp_display_text(10, 102, "长按 BOOT 启动网页", TH_ACCENT, -1, 1);
+        bsp_display_text(10, 128, "启动后暂停天气/日历/门户/", TH_DIM, -1, 1);
+        bsp_display_text(10, 146, "墨水屏，只保留 WiFi 与网页", TH_DIM, -1, 1);
+    }
 }
 
 static void render_stats(void)
@@ -2847,7 +3078,7 @@ void ui_noise_test(void)
 void ui_goto(int idx)
 {
     /* 允许串口直接跳到模型页（SC_MODEL = 12），但验证码页不能手动切 */
-    if (idx < 0 || idx >= SC_COUNT || idx == SC_CAPTCHA) {
+    if (idx < 0 || idx >= SC_COUNT || idx == SC_CAPTCHA || idx == SC_DDL || idx == SC_TT) {
         return;
     }
     s_screen = idx;
@@ -3045,6 +3276,15 @@ static void ui_task(void *arg)
     while (true) {
         night_lite_sync();      /* 夜间关 WiFi 时同步进入/退出极简时钟 */
         int sc = s_screen;
+
+        /* 离开网页页自动关闭专注模式，避免忘记关闭导致其它后台一直暂停 */
+        if (s_web_mode && sc != SC_WEB) {
+            webui_stop();
+            s_web_mode = false;
+            time_weather_set_paused(false);
+            s_force_redraw = true;
+            ESP_LOGW(TAG, "离开网页页：自动关闭网页并恢复后台");
+        }
 
         if (sc == SC_CAPTCHA) {
             /* 验证码界面由回调自己画，这里不动。
@@ -3290,6 +3530,15 @@ static void ui_task(void *arg)
             draw_header("二维码", s_state);
             render_qr();
             break;
+        case SC_DDL:
+            render_ddl();
+            break;
+        case SC_TT:
+            render_tt();
+            break;
+        case SC_WEB:
+            render_web();
+            break;
         
         case SC_MODEL:
             draw_header("模型", s_state);
@@ -3497,6 +3746,10 @@ static void esl_pre_task(void *arg)
     while (true) {
         /* 夜间关 WiFi 时段不碰 BLE：预渲染会起蓝牙栈 + 刷整个价签，
            8 小时里白做 96 次，是隐藏的耗电大头。白天恢复后照常。 */
+        if (s_web_mode) {                 /* 网页专注模式：停预渲染 */
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            continue;
+        }
         if (s_night_idle) {
             last = now_ms();            /* 别攒着一恢复就立刻补做 */
             vTaskDelay(pdMS_TO_TICKS(60000));
@@ -3536,6 +3789,7 @@ static void esl_schedule_task(void *arg)
         struct tm t;
         localtime_r(&now, &t);
 
+        if (s_web_mode) { vTaskDelay(pdMS_TO_TICKS(5000)); continue; }   /* 网页专注模式：停定时推送 */
         if (t.tm_year >= 120) {                 /* 时间已同步才有意义 */
             int hour = t.tm_hour;
             bool night = (hour >= 23 || hour < 7);
@@ -3687,6 +3941,21 @@ static void poll_longpress(void)
                         s_screen = SC_STATUS;
                         s_force_redraw = true;
                         ESP_LOGI(TAG, "长按：回到状态页");
+                    } else if (s_screen == SC_WEB) {
+                        /* 长按：启停板载网页；启动时暂停其它后台，只留 WiFi+网页 */
+                        if (s_web_mode) {
+                            webui_stop();
+                            s_web_mode = false;
+                            time_weather_set_paused(false);
+                            ESP_LOGI(TAG, "长按：关闭网页，恢复其它后台");
+                        } else if (webui_start() == ESP_OK) {
+                            s_web_mode = true;
+                            time_weather_set_paused(true);
+                            ESP_LOGI(TAG, "长按：启动网页，暂停其它后台");
+                        } else {
+                            ESP_LOGE(TAG, "网页服务启动失败，未进入专注模式");
+                        }
+                        s_force_redraw = true;
                     } else if (s_screen == SC_INFO) {
                         /* manual weather: di kaichang an li ji gengxin tianqi */
                         time_weather_force_refresh();
@@ -4205,7 +4474,7 @@ static void on_button(bsp_button_t btn, void *user)
 
     /* 二维码页：短按 BOOT 在 WiFi / 仓库之间切换 */
     if (s_screen == SC_QR && btn == BSP_BTN_BOOT) {
-        s_qr_mode = (s_qr_mode + 1) % 2;
+        s_qr_mode = (s_qr_mode + 1) % 3;
         s_force_redraw = true;
         return;
     }
@@ -4513,6 +4782,10 @@ static void cal_refresh_task(void *arg)
     vTaskDelay(pdMS_TO_TICKS(20000));
 
     for (;;) {
+        if (s_web_mode) {                 /* 网页专注模式：停日历刷新 */
+            vTaskDelay(pdMS_TO_TICKS(5000));
+            continue;
+        }
         time_weather_t tw;
         time_weather_get(&tw);
 
@@ -4599,6 +4872,10 @@ static void night_wifi_task(void *arg)
     vTaskDelay(pdMS_TO_TICKS(120 * 1000));      /* 等开机流程稳定 */
 
     while (true) {
+        if (s_web_mode) {                 /* 网页专注模式：别关 WiFi、别切极简 */
+            vTaskDelay(pdMS_TO_TICKS(20000));
+            continue;
+        }
         time_t now = 0;
         time(&now);
         struct tm t;
@@ -4982,6 +5259,8 @@ void app_main(void)
 
     /* 网络监控和天气要在联网后才有意义，先起任务让它们自己等 */
 
+    /* 板载网页不随开机启动：在「网页」页长按 BOOT 才开启，避免常驻占用资源/射频 */
+
     /* 墨水屏页面预渲染（独立任务，每 5 分钟一次） */
     xTaskCreate(esl_pre_task, "eslpre", 4096, NULL, 1, NULL);
 
@@ -5064,6 +5343,7 @@ void app_main(void)
     bool need_wifi_reload = false;
 
     for (;;) {
+        /* 门户登录/探活始终运行：每日联网认证必须成功，网页专注模式也不暂停它 */
         /* 夜间省电：WiFi 关着，主循环先歇着，别去探测/重连。
            但重启请求得处理，不然网页点了"重启"要等到早上 7 点 */
         if (s_night_idle) {
@@ -5232,6 +5512,36 @@ void app_main(void)
             set_state(ST_WIFI, "掉线重连");
         }
         was_connected = connected;
+
+        /* 备用 SSID：断开超过 45 秒就在 主 / 备2 / 备3 之间轮换（宿舍→教室→图书馆） */
+        {
+            static int alt_idx = 1;   /* 1=备2，首次切换别又回到刚失败的主 SSID */
+            static int64_t alt_down_ms = 0;
+            const app_settings_t *wf = config_store_get();
+            int64_t nm = now_ms();
+            if (connected) {
+                alt_down_ms = 0;
+            } else if (wf->wifi_alt_valid) {
+                if (alt_down_ms == 0) {
+                    alt_down_ms = nm;
+                } else if (nm - alt_down_ms > 45000) {
+                    const char *ss = NULL;
+                    const char *pw = NULL;
+                    switch (alt_idx % 3) {
+                    case 0:  ss = wf->wifi_ssid;  pw = wf->wifi_pass;  break;
+                    case 1:  ss = wf->wifi_ssid2; pw = wf->wifi_pass2; break;
+                    default: ss = wf->wifi_ssid3; pw = wf->wifi_pass3; break;
+                    }
+                    if (ss != NULL && ss[0] != '\0') {
+                        ESP_LOGW(TAG, "WiFi 断开 %lld 秒，切到备用 SSID：%.3s***",
+                                 (long long) ((nm - alt_down_ms) / 1000), ss);
+                        wifi_sta_reload(ss, pw != NULL ? pw : "");
+                    }
+                    alt_idx++;
+                    alt_down_ms = nm;
+                }
+            }
+        }
 
         if (connected) {
             portal_client_set_my_ip(wifi_sta_ip());

@@ -85,6 +85,9 @@ const char *time_weather_wmo_text(int code);
 void time_weather_tls_lock(void);
 void time_weather_tls_unlock(void);
 
+/** 网页专注模式：暂停天气/对时/空气质量等联网拉取 */
+void time_weather_set_paused(bool on);
+
 void time_weather_force_refresh(void);
 
 void time_weather_refresh(void);

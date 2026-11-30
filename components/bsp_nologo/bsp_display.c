@@ -629,51 +629,24 @@ static int utf8_decode(const char *s, uint32_t *cp)
     return 1;
 }
 
-/* BUG-62: 原来每查一个字都要把 1085 个字逐个 utf8_decode，文本宽度和
-   绘制还各扫一遍。这里首次使用时解码一次、按码点排序，之后二分查找。 */
-typedef struct {
-    uint32_t cp;
-    uint16_t idx;
-} cjk_entry_t;
-static cjk_entry_t s_cjk_index[FONT_CJK_COUNT];
-static int s_cjk_index_n = 0;
-static bool s_cjk_index_ready = false;
-
-static void cjk_index_build(void)
-{
-    if (s_cjk_index_ready) return;
-    /* 复用显示递归锁串行化首次构建：既能防止重复构建，又不会在临界区里
-       做几十万次比较。qsort 在新版 newlib 里可能分配临时缓冲，这里用插入排序。 */
-    display_lock();
-    if (!s_cjk_index_ready) {
-        const char *p = font_cjk_chars;
-        int idx = 0;
-        while (*p && idx < FONT_CJK_COUNT) {
-            uint32_t cp;
-            p += utf8_decode(p, &cp);
-            cjk_entry_t e = { cp, (uint16_t) idx };
-            int j = idx;
-            while (j > 0 && s_cjk_index[j - 1].cp > e.cp) {
-                s_cjk_index[j] = s_cjk_index[j - 1];
-                j--;
-            }
-            s_cjk_index[j] = e;
-            idx++;
-        }
-        s_cjk_index_n = idx;
-        s_cjk_index_ready = true;
-    }
-    display_unlock();
-}
+/* 汉字统一用共享表（font_shared，6963 字，按码点升序）：LCD 与墨水屏同一套字库，
+   不会再出现“LCD 有字、墨水屏缺字”的不一致。 */
+#include "font_cjk.h"
 
 static int cjk_index(uint32_t cp)
 {
-    cjk_index_build();
-    int lo = 0, hi = s_cjk_index_n - 1;
+    int lo = 0, hi = FONT_CJK_SHARED_COUNT - 1;
     while (lo <= hi) {
         int mid = (lo + hi) / 2;
-        if (s_cjk_index[mid].cp == cp) return s_cjk_index[mid].idx;
-        if (s_cjk_index[mid].cp < cp) lo = mid + 1; else hi = mid - 1;
+        uint32_t v = font_cjk_shared_cp[mid];
+        if (v == cp) {
+            return mid;
+        }
+        if (v < cp) {
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
     }
     return -1;
 }
@@ -688,9 +661,9 @@ static const uint16_t *glyph_for(uint32_t cp, int *w, int *h)
     }
     int i = cjk_index(cp);
     if (i >= 0) {
-        *w = FONT_CJK_W;
-        *h = FONT_CJK_H;
-        return &font_cjk_bits[i * FONT_CJK_H];
+        *w = FONT_CJK16_ROWS;
+        *h = FONT_CJK16_ROWS;
+        return &font_cjk16_shared[i * FONT_CJK16_ROWS];
     }
     return NULL;
 }
