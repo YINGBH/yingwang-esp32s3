@@ -5312,16 +5312,24 @@ void app_main(void)
             int64_t retry_now = esp_timer_get_time() / 1000;
             s_last_login_try_ms = retry_now - 4 * 60 * 1000;
 
-            /* WiFi 没连上就先等它（最多 30 秒），否则发什么都白搭 */
+            /* WiFi 没连上就先等它，否则发什么都白搭。
+               原来被动干等 30 秒——如果 WiFi 正好在退避（reason=2/203 后等
+               5/10/20/30/60 秒），用户按 AUTH 只能干等，体感"认证太慢"。
+               改成：等 3 秒还没连上就主动催一次重连（force_reconnect 内部有
+               30 秒节流，不会和退避定时器撞车），最多等 12 秒。 */
             int waited = 0;
-            while (wifi_sta_ip()[0] == '\0' && waited < 30) {
+            while (wifi_sta_ip()[0] == '\0' && waited < 12) {
                 vTaskDelay(pdMS_TO_TICKS(1000));
                 waited++;
+                if (waited == 3 || waited == 10) {
+                    ESP_LOGW(TAG, "强制认证：WiFi 还没连上（%d秒），主动催重连", waited);
+                    wifi_sta_force_reconnect();
+                }
             }
             if (wifi_sta_ip()[0] == '\0') {
-                ESP_LOGE(TAG, "强制认证失败：WiFi 30 秒内没连上");
+                ESP_LOGE(TAG, "强制认证失败：WiFi 12 秒内没连上");
                 set_state(ST_ERROR, "WiFi 没连上");
-                vTaskDelay(pdMS_TO_TICKS(5000));
+                vTaskDelay(pdMS_TO_TICKS(3000));
                 continue;
             }
 
