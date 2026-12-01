@@ -5071,6 +5071,21 @@ static void daily_hito_task(void *arg)
     vTaskDelete(NULL);
 }
 
+/* 是否在每日认证窗口 06:30~07:30（本地时间）。
+   只有在这个窗口内才主动做门户认证；窗口外一律不主动登录，
+   避免整天反复认证、一直卡“检测中”。已在线（探测 ONLINE）不受此限制。 */
+static bool in_daily_login_window(void)
+{
+    time_t now = time(NULL);
+    if (now < 1600000000L) {        /* 时间没同步，别乱判 */
+        return false;
+    }
+    struct tm tm_now;
+    localtime_r(&now, &tm_now);
+    int m = tm_now.tm_hour * 60 + tm_now.tm_min;
+    return (m >= 6 * 60 && m < 7 * 60 + 30);
+}
+
 static void daily_login_check(void)
 {
     time_t now = time(NULL);
@@ -5083,19 +5098,28 @@ static void daily_login_check(void)
     if (s_last_login_day == day) {
         return;                     /* 今天已经登过 */
     }
-    /* 每天 6:00 开始尝试，失败每 5 分钟重试一次，直到成功。
-       6:00~7:30 有 18 次机会，覆盖路由器开机误差和 WiFi 抖动。 */
-    if (tm_now.tm_hour < 6) {
-        return;
+    /* 确保 6 点必过的节律：
+       - 时间精确且处于 06:00~07:30 窗口 → 每 3 分钟重试（6:00~7:30 约 30 次机会）；
+       - 时间不精确（RTC 掉电用 wx_ts 近似时间，无法可靠判断钟点）→ 每 8 分钟兜底尝试，防漏登；
+       - 其它时间 → 每 30 分钟缓慢重试。
+       成功/已在线后 s_last_login_day==今天 即停。 */
+    bool exact = time_weather_is_exact();
+    bool in_win = in_daily_login_window();
+    int64_t cadence_ms;
+    if (!exact) {
+        cadence_ms = 8 * 60 * 1000;
+    } else if (in_win) {
+        cadence_ms = 3 * 60 * 1000;
+    } else {
+        cadence_ms = 30 * 60 * 1000;
     }
-    /* 失败后每 5 分钟重试一次：6 点路由器可能还没起来，
-       或者关联要等一会儿，不能试一次就放弃一整天 */
     int64_t now_ms = esp_timer_get_time() / 1000;
-    if (s_last_login_try_ms != 0 && now_ms - s_last_login_try_ms < 5 * 60 * 1000) {
+    if (s_last_login_try_ms != 0 && now_ms - s_last_login_try_ms < cadence_ms) {
         return;
     }
-    if (login_backoff_active()) {
-        return;                     /* 自动登录正在退避，别刷门户 */
+    /* 关键窗口（6:00~7:30）内不受“失败退避”限制，保证这段一直在试；其它时间才退避。 */
+    if (login_backoff_active() && exact && !in_win) {
+        return;
     }
     s_last_login_try_ms = now_ms;
     ESP_LOGW(TAG, "每日登录：今天(%d)还没成功登录过，主动认证一次", day);
@@ -5297,7 +5321,7 @@ void app_main(void)
             portal_wlan_t bw;
             memset(&bw, 0, sizeof(bw));
             portal_probe_t pr = portal_probe(&bw);
-            if (pr == PORTAL_NEED_LOGIN) {
+            if (pr == PORTAL_NEED_LOGIN && in_daily_login_window()) {
                 /* 开机认证成功必须 mark_login_done：
                    现在登录成功会清 5 分钟节流，不记"今天已登"的话，
                    time_weather_start 对时成功后 daily_login_check 立刻看到
@@ -5928,6 +5952,13 @@ void app_main(void)
         if (s_net_was_down) {
             s_net_was_down = false;
             login_note_net_ok();
+        }
+        /* 非 6:30~7:30 认证时段：不做门户登录（已在线在上面 PORTAL_ONLINE 已处理，
+           不受此限）。避免非窗口时间反复认证、一直卡“检测中”；等窗口内再执行。 */
+        if (!in_daily_login_window() && !s_force_auth) {
+            set_state(ST_ERROR, "非认证时段");
+            vTaskDelay(pdMS_TO_TICKS(check_interval_s() * 1000));
+            continue;
         }
         if (login_backoff_active()) {
             /* 退避中：只显示状态，不再提交，等退避时间到 */

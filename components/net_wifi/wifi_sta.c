@@ -212,24 +212,14 @@ static void event_handler(void *arg, esp_event_base_t base,
                           int32_t id, void *data)
 {
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
-        /* 连接前的 WiFi 参数（1Mbps 管理帧 / 伪装 MAC / 关省电 / 只 11bgn /
-           不活跃 60s）必须**无条件应用**。原来这些全写在"没有退避定时器"
-           的 else 分支里，而定时器在 esp_wifi_start() 之前就建好了，导致
-           正常启动时这段根本不执行——协议/inactive 一直是默认值。 */
-        if (s_rate_1m) {
-            esp_err_t re = esp_wifi_config_80211_tx_rate(WIFI_IF_STA, WIFI_PHY_RATE_1M_L);
-            ESP_LOGW(TAG, "锁定 1Mbps 发送: %s", esp_err_to_name(re));
-        }
+        /* 与原版一致：只关省电；不再强制 11bgn / inactive / 1Mbps。
+           （实测强制这些在本 AP 上反而更容易触发 reason=2/4 关联失败） */
         /* 必须在 connect 之前改 MAC，否则会返回 ESP_ERR_WIFI_STATE */
         if (s_mac_set) {
             esp_err_t me = esp_wifi_set_mac(WIFI_IF_STA, s_mac);
             ESP_LOGW(TAG, "应用伪装 MAC: %s", esp_err_to_name(me));
         }
-        esp_wifi_set_ps(WIFI_PS_NONE);                 /* 关省电：不错过 AP 的包 */
-        esp_wifi_set_protocol(WIFI_IF_STA,
-                              WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
-        esp_wifi_set_inactive_time(WIFI_IF_STA, 60);   /* 不活跃 60 秒才断（默认 10） */
-        ESP_LOGI(TAG, "已关闭省电、只启用 11bgn、不活跃超时 60 秒");
+        esp_wifi_set_ps(WIFI_PS_NONE);                 /* 关省电 */
 
         /* 一律走退避定时器，避免和正在进行的连接撞车 */
         if (s_recon_tmo) {
@@ -264,16 +254,11 @@ static void event_handler(void *arg, esp_event_base_t base,
             ESP_LOGW(TAG, "已连续失败 %d 次，继续按退避重连（不重启驱动）", s_fail_streak);
         }
 
-        /* 温和退避：8s → 20s → 45s → 90s → 180s → 300s 封顶。
-           华为 AP 对反复关联失败的设备会临时限流（reason=2/4/203 正反馈），
-           节奏放得比原来更慢，给 AP 足够时间把坏状态过期掉；连续失败很多次
-           直接按 5 分钟一次，避免"越敲越被拒"。 */
-        static const uint32_t steps[] = { 8000, 20000, 45000, 90000, 180000, 300000 };
-        int idx = s_retry <= 1 ? 0 : (s_retry >= 6 ? 5 : s_retry - 1);
+        /* 退避：5s → 10s → 20s → 30s → 60s 封顶（**与原版 v16 一致**）。
+           过长的退避会让“掉线后长时间连不回来”，反而显得极不稳定。 */
+        static const uint32_t steps[] = { 5000, 10000, 20000, 30000, 60000 };
+        int idx = s_retry <= 1 ? 0 : (s_retry >= 5 ? 4 : s_retry - 1);
         uint32_t delay_ms = steps[idx];
-        if (s_fail_streak >= 30) {
-            delay_ms = 300000;      /* 长期连不上：5 分钟一次，等 AP 恢复 */
-        }
         if (s_recon_tmo != NULL) {
             esp_timer_stop(s_recon_tmo);
             esp_timer_start_once(s_recon_tmo, (uint64_t) delay_ms * 1000);
