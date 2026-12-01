@@ -106,33 +106,6 @@ typedef struct {
        esl_text_long_valid: 1 = 用过长字段（哪怕清空）；0 = 老配置，用 esl_text。 */
     char     esl_text_long[96];
     uint8_t  esl_text_long_valid;
-
-    /* ── 已废弃：股票功能已移除，这两个字段仅为保持 NVS blob 布局而保留 ──
-       直接删除会让结构体变短，NVS 里旧 blob 的长度对不上，magic 校验失败会
-       连 WiFi / 账号一起丢配置。不要再读写它们。 */
-    char     stock_code[16];
-    uint8_t  stock_code_valid;
-
-    /* ── DDL 倒计时（末位追加；旧 blob 读出来全 0 = 未设置）──
-       ddl_name[i] 显示名（≤11 字节），ddl_md[i] = mm*100+dd，0 = 未设置。
-       设置方式：串口/网页 `SET ddl1=期末:01-15`（空值 = 清除）。 */
-    char     ddl_name[3][12];
-    uint16_t ddl_md[3];
-    uint8_t  ddl_valid;
-
-    /* ── 课表（末位追加；旧 blob 全 0 = 未设置）──
-       tt_line[d]（d=0 周一 … 6 周日）格式：
-       "08:00-09:40 高数 A101|10:00-11:40 英语 B202"，节与节用 | 分隔。 */
-    char     tt_line[7][128];
-    uint8_t  tt_valid;
-
-    /* ── 备用 WiFi（末位追加；旧 blob 全 0 = 未设置）──
-       断开超过 45 秒就在 主/备用2/备用3 之间轮换，适配宿舍/教室/图书馆。 */
-    char     wifi_ssid2[32];
-    char     wifi_pass2[64];
-    char     wifi_ssid3[32];
-    char     wifi_pass3[64];
-    uint8_t  wifi_alt_valid;
 } app_settings_t;
 
 /**

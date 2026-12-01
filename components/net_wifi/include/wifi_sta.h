@@ -7,7 +7,6 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "esp_err.h"
-#include "esp_wifi_types.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -77,10 +76,6 @@ const char *wifi_sta_ip(void);
 #define WIFI_RSSI_UNKNOWN  (-126)  /**< 扫描没成功，结论未知 */
 #define WIFI_RSSI_BUSY     (-125)  /**< 正在关联，这次不扫 */
 int8_t wifi_sta_target_rssi(const char *ssid);
-
-/** 主动扫描全部 AP：内部临时暂停自动重连，扫完自动恢复连接。
- *  out/max 为结果缓冲；*total 返回扫到的总数（可能 > max）。返回 ESP_OK 表示扫描成功。 */
-esp_err_t wifi_sta_scan_all(wifi_ap_record_t *out, uint16_t max, uint16_t *total);
 
 /** 最近一次断连的 reason 码（0 = 一直连着，-1 = 还没断过）。
  *  reason=201 才代表 NO_AP_FOUND（真的不在附近）；

@@ -427,18 +427,6 @@ int flog_clear(void)
     if (s_task != NULL) {
         vTaskSuspend(s_task);
     }
-    /* 先在锁内把元数据清零：flush_stage 见 s_page<0 会直接返回，
-       flog_task 又已挂起，故擦除期间不会有任何 flash 写入 */
-    s_page = -1;
-    s_off = 0;
-    s_seq = 0;
-    s_stage_len = 0;
-    if (s_lock != NULL) {
-        xSemaphoreGive(s_lock);
-    }
-
-    /* 锁外擦除：flog_append 仍能往 s_stage 累积（不写 flash），
-       避免持锁做长 IO 阻塞所有日志写入数秒 */
     int failed = 0;
     for (int p = 0; p < FLOG_PAGES; p++) {
         esp_err_t e = esp_partition_erase_range(
@@ -451,13 +439,10 @@ int flog_clear(void)
             vTaskDelay(pdMS_TO_TICKS(10));
         }
     }
-
-    /* 擦完重新拿锁，丢弃擦除期间 flog_append 累积的 staging 数据 */
-    if (s_lock != NULL) {
-        xSemaphoreTake(s_lock, portMAX_DELAY);
-    }
+    s_page = -1;
+    s_off = 0;
     s_seq = 0;
-    s_stage_len = 0;
+    s_stage_len = 0;   /* s_lock 已在开头持有，这里直接改，无需再 take */
     if (s_lock != NULL) {
         xSemaphoreGive(s_lock);
     }

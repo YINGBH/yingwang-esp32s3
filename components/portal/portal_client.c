@@ -220,7 +220,6 @@ static bool s_abort_when_full = false;
 
 /* 最近一次请求是否因为 DNS 解析失败（getaddrinfo 202）而失败 */
 static volatile bool s_dns_failed = false;
-static volatile int  s_req_timeout_override = 0;   /* >0 时临时覆盖 http_request 超时(ms)，用于快速探测 */
 static volatile bool s_login_busy = false;   /* 登录进行中，测试命令别插队 */
 
 static void store_cookie(const char *raw)
@@ -385,7 +384,7 @@ static int http_request(const char *url, esp_http_client_method_t method,
         .method                = method,
         .event_handler         = http_event,
         .user_data             = &ctx,
-        .timeout_ms            = s_req_timeout_override > 0 ? s_req_timeout_override : HTTP_TIMEOUT_MS,
+        .timeout_ms            = HTTP_TIMEOUT_MS,
         .disable_auto_redirect = no_redirect,
         .buffer_size           = 1024,
         .buffer_size_tx        = 1024,
@@ -759,15 +758,9 @@ static int probe_multi_online(portal_wlan_t *out)
                （把登录页原样返回）。这里不能判"在线"，否则会永远不去认证；
                交给下面的多站点探测，按内容再判一次。 */
             ESP_LOGW(TAG, "%s 回 200（疑似被劫持），改走多站点探测", urls[0]);
-        } else if (kst < 0) {
-            /* DNS 没解析成功/连接失败：未认证时很常见（DNS 被拦，getaddrinfo 202）。
-               别再逐个域名挨个等 ~20s 超时，直接返回 -2，让上层走"门户 IP 直连"。
-               在线时这里会是 204，不会走到这里。 */
-            ESP_LOGW(TAG, "Keep-Alive 探测失败（%d），DNS 多半被拦，直接转门户 IP 判断", kst);
-            return -2;
-        } else {
-            ESP_LOGW(TAG, "Keep-Alive 探测返回 %d，改用多站点探测", kst);
         }
+        /* 其它状态码/失败 → 走原来的多站点兜底逻辑 */
+        ESP_LOGW(TAG, "Keep-Alive 探测返回 %d，改用多站点探测", kst);
     }
 
     for (int i = 0; i < 4; i++) {
@@ -823,79 +816,14 @@ static portal_probe_t probe_portal_by_ip(portal_wlan_t *out)
 {
     portal_wlan_t fresh;
     memset(&fresh, 0, sizeof(fresh));
-
-    /* 【优先·无 DNS 直连外部 IP 触发门户】未认证时，HTTP 访问任意非白名单 IP
-       会被校园网关 302 跳到门户，Location 里带 wlanuserip/wlanacip。
-       用 IP 直连（不需 DNS）最快拿到参数，避免先做域名解析 ~20s 超时。
-       这是“检测中”时间最长的主要来源，放在最前面。 */
-    {
-        static const char *ipurls[] = {
-            "http://223.5.5.5/", "http://114.114.114.114/",
-            "http://1.1.1.1/", "http://60.223.0.221/",
-        };
-        char loc[LOCATION_CAP];
-        size_t blen = 0;
-        static char pbody[1024];
-        for (int i = 0; i < 4; i++) {
-            memset(loc, 0, sizeof(loc));
-            blen = 0;
-            int st = http_request(ipurls[i], HTTP_METHOD_GET, NULL, 0,
-                                  true, pbody, sizeof(pbody), &blen, loc, sizeof(loc));
-            if (st <= 0) {
-                continue;
-            }
-            if (loc[0] != '\0' && strstr(loc, "wlan") != NULL) {
-                take_portal_params(loc, &fresh);
-            }
-            if (fresh.wlan_user_ip[0] == '\0' && blen > 0 &&
-                (strstr(pbody, "wlanuserip") != NULL || strstr(pbody, "index.wlan") != NULL)) {
-                take_portal_params(pbody, &fresh);
-            }
-            if (fresh.wlan_user_ip[0] != '\0') {
-                if (out) {
-                    *out = fresh;
-                }
-                ESP_LOGW(TAG, "DNS 不可用，直连外部IP触发门户，解析到 wlanuserip=%s —— 走 IP 登录",
-                         fresh.wlan_user_ip);
-                return PORTAL_NEED_LOGIN;
-            }
-        }
+    if (!trigger_portal_redirect(&fresh) || fresh.wlan_user_ip[0] == '\0') {
+        return PORTAL_UNREACHABLE;
     }
-
-    /* 兜底：走域名“触发门户跳转”拿参数（DNS 可用时才快，排在 IP 直连之后） */
-    if (trigger_portal_redirect(&fresh) && fresh.wlan_user_ip[0] != '\0') {
-        if (out) {
-            *out = fresh;
-        }
-        ESP_LOGW(TAG, "DNS 不可用，但门户 IP 直接可达 —— 判定为需要登录");
-        return PORTAL_NEED_LOGIN;
+    if (out) {
+        *out = fresh;
     }
-
-    /* 走到这里说明“触发门户跳转”也失败了——因为它同样用域名，而校园网在
-       未认证阶段常把 DNS 封掉（getaddrinfo 202），形成
-       “DNS 挂 → 探测/触发失败 → 永不登录” 的死锁。
-       但门户登录全程走 IP（不需要 DNS）：用缓存/站点默认的门户参数按 IP
-       试一次 open_index，能拿到登录页就判定“需要登录”，交给上层用 IP 登录，
-       登录成功后 DNS 自然放开。 */
-    portal_load_wlan();
-    portal_wlan_t cand = s_wlan;
-    if (cand.wlan_ac_ip[0] == '\0') {
-        strlcpy(cand.wlan_ac_ip, site_ac_ip(), sizeof(cand.wlan_ac_ip));
-    }
-    if (cand.ssid[0] == '\0') {
-        strlcpy(cand.ssid, site_ssid(), sizeof(cand.ssid));
-    }
-    if (cand.wlan_user_ip[0] == '\0' && s_my_ip[0] != '\0') {
-        strlcpy(cand.wlan_user_ip, s_my_ip, sizeof(cand.wlan_user_ip));
-    }
-    if (cand.wlan_user_ip[0] != '\0' && portal_open_index(&cand) == 0) {
-        if (out) {
-            *out = cand;
-        }
-        ESP_LOGW(TAG, "DNS 不可用，但门户 IP open_index=200 —— 判定需要登录（走 IP 登录）");
-        return PORTAL_NEED_LOGIN;
-    }
-    return PORTAL_UNREACHABLE;
+    ESP_LOGW(TAG, "DNS 不可用，但门户 IP 直接可达 —— 判定为需要登录");
+    return PORTAL_NEED_LOGIN;
 }
 
 
@@ -993,64 +921,9 @@ bool portal_refresh_params(portal_wlan_t *out)
     return false;
 }
 
-/* 极快路径：不依赖 DNS，直连外部 IP（HTTP 访问非白名单 IP 会被网关 302 到门户）。
-   用短超时（1.5s），命中即判定“需要登录”，避免先做域名解析浪费 ~20s。
-   在线时这些 IP:80 通常被 RST/快速失败，代价很小。 */
-static bool probe_ip_trigger_fast(portal_wlan_t *out)
-{
-    static const char *ipurls[] = { "http://223.5.5.5/" };   /* 只用最常被网关拦截的一个，减小在线时额外延时 */
-    char loc[LOCATION_CAP];
-    size_t blen = 0;
-    static char pbody[1024];
-    portal_wlan_t fresh;
-    memset(&fresh, 0, sizeof(fresh));
-    bool hit = false;
-    s_req_timeout_override = 1200;
-    for (int i = 0; i < 1 && !hit; i++) {
-        memset(loc, 0, sizeof(loc));
-        blen = 0;
-        int st = http_request(ipurls[i], HTTP_METHOD_GET, NULL, 0, true,
-                              pbody, sizeof(pbody), &blen, loc, sizeof(loc));
-        if (st <= 0) {
-            continue;
-        }
-        if (loc[0] != '\0' && strstr(loc, "wlan") != NULL) {
-            take_portal_params(loc, &fresh);
-        }
-        if (fresh.wlan_user_ip[0] == '\0' && blen > 0 &&
-            (strstr(pbody, "wlanuserip") != NULL || strstr(pbody, "index.wlan") != NULL)) {
-            take_portal_params(pbody, &fresh);
-        }
-        if (fresh.wlan_user_ip[0] != '\0') {
-            hit = true;
-        }
-    }
-    s_req_timeout_override = 0;
-    if (hit && out) {
-        *out = fresh;
-    }
-    return hit;
-}
-
 portal_probe_t portal_probe(portal_wlan_t *out)
 {
     portal_load_wlan();
-
-    /* 【极快路径】先做纯 IP 触发（无需 DNS，秒级）：命中即判定需登录。 */
-    {
-        portal_wlan_t ft;
-        memset(&ft, 0, sizeof(ft));
-        if (probe_ip_trigger_fast(&ft)) {
-            if (out) {
-                *out = ft;
-                if (out->wlan_user_ip[0] == '\0' && s_my_ip[0] != '\0') {
-                    strlcpy(out->wlan_user_ip, s_my_ip, sizeof(out->wlan_user_ip));
-                }
-            }
-            ESP_LOGW(TAG, "IP 直连快速触发门户，判定需要登录（快速路径）");
-            return PORTAL_NEED_LOGIN;
-        }
-    }
 
     /* 先用多个站点快速判定到底有没有网（校园网常单独拦 bing） */
     {
@@ -1598,16 +1471,20 @@ static portal_login_t submit_login_ex(const char *user, const char *user_pwd_enc
     if (strstr(body, "错误") != NULL || strstr(body, "失败") != NULL) {
         return PORTAL_LOGIN_FAILED;
     }
-    /* v16 宽松判定（用户选择恢复）：前面已排除"已在线 / 验证码错 / 明确成功 /
-       明确错误/失败"，走到这里说明门户没给明确的失败结论，就按成功收尾——
-       与 v16「跳转完成一般就是成功，探测会再确认」一致。
-       代价：偶发"假在线"，但换来每天都能收尾、不反复重试（与原版稳定表现对齐）。 */
     if (maybe_cut) {
-        ESP_LOGW(TAG, "登录结果页被截断（%u 字节），按宽松判定视为成功", (unsigned) len);
-    } else {
-        ESP_LOGW(TAG, "登录结果无明确成功标记，按宽松判定视为成功（%u 字节）", (unsigned) len);
+        /* 结果页超过 4KB 被截断，没看到结论就不能猜成功 */
+        ESP_LOGW(TAG, "登录结果页被截断（%u 字节），无法判断", (unsigned) len);
+        if (msg && msg_len) {
+            strlcpy(msg, "结果页太大，无法判断", msg_len);
+        }
+        return PORTAL_LOGIN_NETERR;
     }
-    return PORTAL_LOGIN_OK;
+    /* 没有明确成功标记时不能猜成功：门户拒绝时可能原样返回登录页
+       （含"中国联通校园宽带业务"标题，但无"成功/失败"字样），
+       旧逻辑直接返回 OK 会让主流程打上"今日已成功"却实际没网。
+       返回 NETERR 让主流程继续探测确认/重试（与 portal_force_login 严格判定对齐）。 */
+    ESP_LOGW(TAG, "登录结果无明确成功标记，按未成功处理（%u 字节）", (unsigned) len);
+    return PORTAL_LOGIN_NETERR;
 }
 
 

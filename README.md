@@ -1,10 +1,3 @@
-> **【v2.27.20 更新 2026-11-30】**
-> - 移除 DDL / 课程表页面及相关显示。
-> - 板载网页改为「网页」页：**长按 BOOT 启停**；支持配置/截图/**OTA**/日志，不再需要 USB 网页工具。
-> - 分区表改为 **OTA 双分区**：只更新应用写 **0x20000**，整片镜像写 **0x0**（会清空 NVS/配置）。
-> - WiFi 稳定性（关模组省电 + 强制 HT20 + WiFi/LWIP 缓冲走 PSRAM）；天气页温度 °C 排版修正；墨水屏汉字 1px 字距；每日门户认证不再被网页模式暂停。
-> - Release 资产：yingwang-v2.27.20-full.bin(写 0x0) / yingwang-v2.27.20.bin(写 0x20000)。
-> 以下旧内容若提到 USB 网页工具、0x10000、无 OTA 等，均已过时，以本段为准。
 # 颖网 · 校园网门户自动认证固件（ESP32-S3）
 
 一块 ESP32-S3 板子替你登录校园网门户：**自己识别验证码、自己提交、掉线自己重登**，
@@ -16,7 +9,7 @@
 ![License](https://img.shields.io/badge/license-MIT-black)
 ![Build](https://img.shields.io/badge/build-v5.5.6%20%C2%B7%200%20warnings-success)
 
-[快速开始](#快速开始) · [文档](#文档) · [Star 趋势](#star-趋势) · [支持学校](#支持学校) · [目录](#目录) · [许可](#许可与免责)
+[快速开始](#快速开始) · [文档](#文档) · [Star 趋势](#star-趋势) · [支持学校](#支持学校) · [目录](#目录) · [**交流群**](#交流群) · [许可](#许可与免责)
 
 ![六个界面](docs/screen_preview.png)
 
@@ -32,7 +25,7 @@
 - **追踪标签扫描**：被动监听 BLE 广播，按厂商指纹识别苹果/谷歌/三星/Tile/DULT/华为/小米标签，本地屏幕显示统计（带厂商 logo）
 - **电子价签**：BLE 直驱 296×128 三色墨水屏，每天推一次日期 / 日历 / 天气，含日出日落
 - **网页后台**：USB 连上后浏览器里看屏幕、按键、改配置、拉日志（**不含 OTA**：分区表没留 `ota_0/ota_1`，升级靠 USB 重烧，见 [docs/固件与烧录.md](docs/固件与烧录.md)）
-- **屏幕界面**：14 屏可翻页 —— 状态 / 信息 / 时钟 / 日历 / 诊断 / 系统 / 价签 / 倒计时 / 秒表 / 作息 / **统计**（每天登录成功失败次数、连续成功天数、称号、全网排名）/ **追踪标签** / **天气**（当前 + 3 天预报、日出日落、空气质量）/ **二维码**（扫码连 WiFi / GitHub 仓库，短按 BOOT 切换）；另有 1 屏隐藏的模型信息页（状态页长按 BOOT 进）
+- **屏幕界面**：12 屏可翻页 —— 状态 / 信息 / 时钟 / 日历 / 诊断 / 系统 / 价签 / 倒计时 / 秒表 / 作息 / **统计**（每天登录成功失败次数、连续成功天数、称号、全网排名）/ **追踪标签**；另有 1 屏隐藏的模型信息页（状态页长按 BOOT 进）
 - **外观自定义**：11 套配色（含 6 套二次元）+ 自定义背景/强调色，边框 · 角标图标 · 角标文字
 
 ## 真机实拍
@@ -103,7 +96,7 @@ python -m esptool --chip esp32s3 -p COM5 -b 921600 write_flash 0x0 yingwang-v2.2
 细节见 [docs/固件与烧录.md](docs/固件与烧录.md)。
 
 **网页后台怎么开**：Windows 双击 `web\启动网页.cmd`（免安装），其他系统
-板子自带网页服务：板子联网后，浏览器直接打开 `http://<板子IP>/` 即可配置、抓屏、OTA（不需要 USB 线，也不再需要本地 serve.py）。
+`python web/serve.py` 后打开 `http://127.0.0.1:8765`。见 [web/README.md](web/README.md)。
 
 > 不想 clone 整个仓库：Release 里有单独的 **`yingwang-web-tool-v2.27.13.zip`**，
 > 解压后双击 `启动网页.cmd` 就能用。
@@ -144,7 +137,7 @@ python -m esptool --chip esp32s3 -p COM5 -b 921600 write_flash 0x0 yingwang-v2.2
 | [docs/固件与烧录.md](docs/固件与烧录.md) | 现成镜像 / 自己编译 / 四个分区怎么烧 |
 | [docs/每日登录.md](docs/每日登录.md) | **每天几点登录**：06:00 定时、22:00–06:00 关网、失败退避，以及「6 点没登上」怎么查 |
 | [docs/串口命令.md](docs/串口命令.md) | 串口 / 网页后台能发哪些命令 |
-| （已移除） | USB 串口网页工具已删除，改用板子自带网页 `http://<板子IP>/` |
+| [web/README.md](web/README.md) | USB 串口网页工具：看屏、改配置、传背景图、抓截图 |
 | [docs/功能巡检.md](docs/功能巡检.md) | 全功能巡检结论（含 WiFi 掉线观察项） |
 | [docs/代码审查.md](docs/代码审查.md) | 扫描功能的审查结论、已修/未修问题 |
 | [docs/追踪标签.md](docs/追踪标签.md) | **扫描页怎么用**，以及怎么加新厂商指纹（含原始载荷分析） |
@@ -152,6 +145,7 @@ python -m esptool --chip esp32s3 -p COM5 -b 921600 write_flash 0x0 yingwang-v2.2
 | [docs/学校名单.md](docs/学校名单.md) | 已验证的学校 / 运营商，以及新增一所学校的步骤 |
 | [发布说明.md](发布说明.md) | 这个发布版做过哪些处理和验证 |
 | [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) | 第三方组件与字体许可 |
+| [交流群](#交流群) | QQ 群 **220745204**，加群密码请邮件 **3165832882@qq.com** 索取 |
 
 ## 目录
 
@@ -161,7 +155,7 @@ components/
   portal/             门户协议：探测、取码、RSA 登录
   captcha/            验证码模型加载与推理
   esl_ble/            电子价签 BLE 协议与画布
-  net_wifi/ net_clock/ calendar/ stats/ qrcodegen/ logring/ usb_console/ ...
+  net_wifi/ net_clock/ calendar/ stats/ logring/ usb_console/ ...
 tools/                字体生成；captcha_train/ 是验证码采集训练工具
 web/                  网页后台（USB 连上后打开）
 model_q.bin           验证码模型（烧到 0xC10000）
@@ -209,6 +203,13 @@ SET portal_ssid=校园网-SSID
 > 这张图由仓库里的 `.github/workflows/star-history.yml` 每天自动更新
 > （`tools/star_history.py` 拉 GitHub stargazers 接口画 SVG），不依赖第三方图床。
 > 想看可交互版本：[star-history.com](https://star-history.com/#YINGBH/yingwang-esp32s3&Date)
+
+## 交流群
+
+| 项 | 内容 |
+|---|---|
+| QQ 群 | **220745204** |
+| 加群密码 | 仓库里不公开，请发邮件到 **3165832882@qq.com** 索取（写明来意即可） |
 
 ## 许可与免责
 

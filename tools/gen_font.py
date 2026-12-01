@@ -110,20 +110,17 @@ def pick_font(candidates, size):
     return None, None
 
 
-def render_glyph(font, ch, w, h, baseline=False, top=False):
+def render_glyph(font, ch, w, h, baseline=False):
     """把一个字符渲染成 h 行 w 位（1 = 亮点）
 
     关键：**不要按字形的墨迹包围盒去居中**。
     以前那样做，'.' 只有 2 行高，居中后跑到第 7~8 行（竖直中间），
     看起来像横杠 —— "v1.7.0" 会显示成 "v1-7-0"。
     现在按基线对齐（ASCII）或整字居中（CJK），所有字符共用同一基线。
-    top=True 用于 "°" 这类上标符号：画在字框顶部，别掉到中间去。
     """
     img = Image.new("L", (w, h), 0)
     d = ImageDraw.Draw(img)
-    if top:
-        d.text((w // 2, 0), ch, fill=255, font=font, anchor="mt")
-    elif baseline:
+    if baseline:
         ascent, _descent = font.getmetrics()
         base_y = ascent
         if base_y > h - 2:
@@ -165,10 +162,17 @@ def main():
     for code in range(32, 127):
         ascii_rows.extend(render_glyph(ascii_font, chr(code), ASCII_W, ASCII_H, baseline=True))
 
-    # 汉字已统一到 components/font_shared（LCD 与墨水屏共用 6963 字），
-    # 这里只生成 ASCII，避免两套字库不一致。
-    seen = []
+    # ---- 汉字 ----
+    seen = collect_cjk()
+    for ch in collect_extra_text():
+        if ch not in seen:
+            seen.append(ch)
+    if not seen:
+        print("[警告] 源码里没扫到中文，界面会是空白")
+
     cjk_rows = []
+    for ch in seen:
+        cjk_rows.extend(render_glyph(cjk_font, ch, CJK_W, CJK_H))
 
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
 
@@ -200,13 +204,12 @@ def main():
     lines.append(emit_bytes(ascii_rows))
     lines.append("};")
     lines.append("")
-    if seen:
-        lines.append("/* 汉字按 FONT_CJK_CHARS 的顺序排列，每字 {CJK_H} 行 */")
-        lines.append("static const uint16_t font_cjk_bits[] = {")
-        lines.append(emit_bytes(cjk_rows))
-        lines.append("};")
-        lines.append("")
-        lines.append("static const char *font_cjk_chars = \"" + "".join(seen) + "\";")
+    lines.append("/* 汉字按 FONT_CJK_CHARS 的顺序排列，每字 {CJK_H} 行 */")
+    lines.append("static const uint16_t font_cjk_bits[] = {")
+    lines.append(emit_bytes(cjk_rows))
+    lines.append("};")
+    lines.append("")
+    lines.append("static const char *font_cjk_chars = \"" + "".join(seen) + "\";")
     lines.append("")
 
     with open(OUT, "w", encoding="utf-8", newline="\n") as f:

@@ -46,8 +46,6 @@
 #include "calendar.h"
 #include "esl_font.h"
 #include "time_weather.h"
-#include "config_store.h"
-#include "font_cjk.h"
 
 /* 连接失败自动重试计数 */
 static int s_retry;
@@ -77,7 +75,6 @@ static volatile char s_status[64] = "待机";
 static uint8_t s_own_addr_type;
 static uint16_t s_conn = BLE_HS_CONN_HANDLE_NONE;
 static int s_stack_holds = 0;   /* >0 = 别的功能占着蓝牙栈（扫描页） */
-static portMUX_TYPE s_ble_lock = portMUX_INITIALIZER_UNLOCKED;   /* 保护 s_stack_holds/s_retry_left 等 RMW 操作 */
 static bool    s_trk_mode = false;      /* true = 正在做标签扫描（广播喂给 tracker_scan） */
 static int64_t s_trk_start_us = 0;
 /* BUG-18: 每轮 discovery 一个序号，用回调 arg 传回去。
@@ -317,35 +314,24 @@ static uint16_t next_cp(const char **p)
     return cp;
 }
 
-/* 汉字统一查 font_shared（与 LCD 同一份，6964 字，按码点升序） */
-static int esl_cp_index(uint16_t cp)
+static const uint8_t *glyph16(uint16_t cp)
 {
-    int lo = 0, hi = FONT_CJK_SHARED_COUNT - 1;
-    while (lo <= hi) {
-        int mid = (lo + hi) / 2;
-        uint16_t v = (uint16_t) font_cjk_shared_cp[mid];
-        if (v == cp) {
-            return mid;
-        }
-        if (v < cp) {
-            lo = mid + 1;
-        } else {
-            hi = mid - 1;
+    for (int i = 0; i < FONT16_COUNT; i++) {
+        if (font16x16[i].cp == cp) {
+            return font16x16[i].bmp;
         }
     }
-    return -1;
+    return NULL;
 }
 
-static const uint16_t *glyph16(uint16_t cp)
+static const uint8_t *glyph12(uint16_t cp)
 {
-    int i = esl_cp_index(cp);
-    return i >= 0 ? &font_cjk16_shared[i * FONT_CJK16_ROWS] : NULL;
-}
-
-static const uint16_t *glyph12(uint16_t cp)
-{
-    int i = esl_cp_index(cp);
-    return i >= 0 ? &font_cjk12_shared[i * FONT_CJK12_ROWS] : NULL;
+    for (int i = 0; i < FONT12_COUNT; i++) {
+        if (font12x12[i].cp == cp) {
+            return font12x12[i].bmp;
+        }
+    }
+    return NULL;
 }
 
 static inline void ink_at(int x, int y, int ink)
@@ -394,24 +380,12 @@ static int draw8s(int x, int y, uint8_t ch, int ink)
 
 static int draw16(int x, int y, uint16_t cp, int ink)
 {
-    if (cp == 0x00B0) {
-        /* 度符号：16px 行里也没有，手绘 6x6 空心圈，占 8px */
-        static const uint8_t deg[6] = { 0x1E, 0x21, 0x21, 0x21, 0x21, 0x1E };
-        for (int r = 0; r < 6; r++) {
-            for (int c = 0; c < 6; c++) {
-                if (deg[r] & (0x20 >> c)) {
-                    ink_at(x + 1 + c, y + r, ink);
-                }
-            }
-        }
-        return 8;
-    }
-    const uint16_t *g = glyph16(cp);
+    const uint8_t *g = glyph16(cp);
     if (g == NULL) {
         return draw8(x, y, '?', ink) * 2;
     }
     for (int r = 0; r < 16; r++) {
-        uint16_t row = g[r];
+        uint16_t row = ((uint16_t) g[r * 2] << 8) | g[r * 2 + 1];
         for (int c = 0; c < 16; c++) {
             if (row & (0x8000 >> c)) {
                 ink_at(x + c, y + r, ink);
@@ -423,28 +397,14 @@ static int draw16(int x, int y, uint16_t cp, int ink)
 
 static int draw12(int x, int y, uint16_t cp, int ink)
 {
-    if (cp == 0x00B0) {
-        /* 度符号：font12x12 里没有，手绘一个 4x4 空心小圈当上标，占 8px */
-        static const uint8_t deg[4] = { 0x6, 0x9, 0x9, 0x6 };
-        for (int r = 0; r < 4; r++) {
-            for (int c = 0; c < 4; c++) {
-                if (deg[r] & (0x8 >> c)) {
-                    ink_at(x + 2 + c, y + r, ink);
-                }
-            }
-        }
-        return 8;
-    }
-    const uint16_t *g = glyph12(cp);
+    const uint8_t *g = glyph12(cp);
     if (g == NULL) {
         return draw8(x, y, '?', ink);
     }
     for (int r = 0; r < 12; r++) {
-        uint16_t row = g[r];
+        uint16_t row = ((uint16_t) g[r * 2] << 8) | g[r * 2 + 1];
         for (int c = 0; c < 12; c++) {
-            /* 12px 字模存在 bit11..0（MSB 在 bit11），必须用 0x800 起取，
-               否则右移 4px 并丢掉最右 4 列 → 字形残缺/错位 */
-            if (row & (0x800 >> c)) {
+            if (row & (0x8000 >> c)) {
                 ink_at(x + c, y + r, ink);
             }
         }
@@ -455,12 +415,12 @@ static int draw12(int x, int y, uint16_t cp, int ink)
 /* 放大绘制：16x16 汉字点阵按 scale 倍放大（temp 用 2 倍数码牌效果） */
 static int draw16_big(int x, int y, uint16_t cp, int ink, int scale)
 {
-    const uint16_t *g = glyph16(cp);
+    const uint8_t *g = glyph16(cp);
     if (g == NULL) {
         return 16 * scale;
     }
     for (int r = 0; r < 16; r++) {
-        uint16_t row = g[r];
+        uint16_t row = ((uint16_t) g[r * 2] << 8) | g[r * 2 + 1];
         for (int c = 0; c < 16; c++) {
             if (row & (0x8000 >> c)) {
                 for (int dy = 0; dy < scale; dy++) {
@@ -512,7 +472,7 @@ static int text_w(const char *s)
     const char *p = s;
     while (*p) {
         uint16_t cp = next_cp(&p);
-        w += (cp < 0x80 || cp == 0x00B0) ? 8 : 17;
+        w += (cp < 0x80) ? 8 : 16;
     }
     return w;
 }
@@ -523,7 +483,7 @@ static int text(const char *s, int x, int y, int ink)
     while (*p) {
         uint16_t cp = next_cp(&p);
         x += (cp < 0x80) ? draw8(x, y, (uint8_t) cp, ink)
-                         : (cp == 0x00B0 ? draw16(x, y, cp, ink) : draw16(x, y, cp, ink) + 1);
+                         : draw16(x, y, cp, ink);
     }
     return x;
 }
@@ -539,7 +499,7 @@ static int text12_w(const char *s)
     const char *p = s;
     while (*p) {
         uint16_t cp = next_cp(&p);
-        w += (cp < 0x80 || cp == 0x00B0) ? 8 : 13;
+        w += (cp < 0x80) ? 8 : 12;
     }
     return w;
 }
@@ -550,7 +510,7 @@ static void text12(const char *s, int x, int y, int ink)
     while (*p) {
         uint16_t cp = next_cp(&p);
         x += (cp < 0x80) ? draw8s(x, y, (uint8_t) cp, ink)
-                         : (cp == 0x00B0 ? draw12(x, y, cp, ink) : draw12(x, y, cp, ink) + 1);
+                         : draw12(x, y, cp, ink);
     }
 }
 
@@ -918,64 +878,6 @@ const char *esl_ble_ui_text(void)
 
 /* 大字日期（16px 字模放大 2 倍）
    价签一天只刷一次，显示时间会一直停在推送那一刻 → 改成日期更实在 */
-/* DDL 倒计时：目标日期（今年，已过按明年）距今天数 */
-static int esl_ddl_days(int mm, int dd)
-{
-    if (mm < 1 || mm > 12 || dd < 1 || dd > 31) {
-        return -1;
-    }
-    time_t now = time(NULL);
-    struct tm t;
-    localtime_r(&now, &t);
-    if (t.tm_year < 120) {
-        return -1;
-    }
-    struct tm today = t;
-    today.tm_hour = 0;
-    today.tm_min = 0;
-    today.tm_sec = 0;
-    struct tm tgt = { 0 };
-    tgt.tm_year = t.tm_year;
-    tgt.tm_mon = mm - 1;
-    tgt.tm_mday = dd;
-    tgt.tm_hour = 12;
-    time_t tn = mktime(&today);
-    time_t tt = mktime(&tgt);
-    if (tt < tn) {               /* 今年已过：按明年算 */
-        tgt.tm_year++;
-        tt = mktime(&tgt);
-    }
-    if (tt < tn) {
-        return -1;
-    }
-    return (int) ((tt - tn + 43200) / 86400);
-}
-
-/* 最近的一条 DDL：返回天数（<0 = 没设置），name 输出名称 */
-static int __attribute__((unused)) esl_nearest_ddl(char *name, size_t cap)
-{
-    app_settings_t cfg;
-    config_store_snapshot(&cfg);
-    int best = -1, idx = -1;
-    for (int i = 0; i < 3; i++) {
-        if (cfg.ddl_md[i] == 0) {
-            continue;
-        }
-        int d = esl_ddl_days(cfg.ddl_md[i] / 100, cfg.ddl_md[i] % 100);
-        if (d < 0) {
-            continue;
-        }
-        if (best < 0 || d < best) {
-            best = d;
-            idx = i;
-        }
-    }
-    if (idx >= 0) {
-        snprintf(name, cap, "%s", cfg.ddl_name[idx][0] ? cfg.ddl_name[idx] : "DDL");
-    }
-    return best;
-}
-
 static void draw_big_date(int y)
 {
     time_weather_t tw;
@@ -991,21 +893,14 @@ static void draw_big_date(int y)
     for (const char *p = tb; *p; p++) {
         w += 16;                     /* 放大 2 倍后 ASCII 16px 宽 */
     }
+    text_big(tb, (ESL_W - w) / 2, y, INK_BLACK, 2);
 
-    /* 星期和日期并列：星期 16px 竖直居中于 32px 的日期左边，整体水平居中 */
+    /* 日期下面补一行星期，信息更完整 */
     if (tw.time_valid) {
         static const char *WD[] = { "日", "一", "二", "三", "四", "五", "六" };
         char wd[16];
         snprintf(wd, sizeof(wd), "星期%s", WD[(tw.weekday % 7 + 7) % 7]);
-        int wdw = text_w(wd);
-        int x = (ESL_W - (wdw + 10 + w)) / 2;
-        if (x < 4) {
-            x = 4;                   /* 极长日期时保底，别贴死左边框 */
-        }
-        text(wd, x, y + 8, INK_BLACK);
-        text_big(tb, x + wdw + 10, y, INK_BLACK, 2);
-    } else {
-        text_big(tb, (ESL_W - w) / 2, y, INK_BLACK, 2);
+        text12(wd, (ESL_W - text12_w(wd)) / 2, y + 34, INK_BLACK);
     }
 }
 
@@ -1117,69 +1012,44 @@ static void draw_info(void)
     /* 大字时间布局：时间顶替日历区 */
     if (s_layout == 1) {
         draw_big_date(40);
-        int y = custom[0] ? 74 : 94;   /* 上移：给底部日出日落留出黑边框空隙 */
         if (custom[0]) {
-            /* 一言/自定义：优先 16px 单行；放不下就用 16px 自动折行（最多两行，
-               约 16 字/行，两行可容 32 字，覆盖 31 字存储上限），保持字号清晰不缩小。 */
-            const int avail = ESL_W - 16;   /* 280：两侧各留 8px 避开 4px 黑边框 */
-            int cw = text_w(custom);
-            if (cw <= avail) {
-                text(custom, (ESL_W - cw) / 2, y, INK_BLACK);
-                y += 18;
-            } else {
-                /* 16px 按字符边界折成最多 2 行 */
-                char lines[2][72];
-                int nl = 0;
+            /* 超宽时按 UTF-8 字符边界截到屏内，避免画到面板外。
+               12px 汉字、8px ASCII，留 8px 边距。 */
+            int cw = text12_w(custom);
+            if (cw > ESL_W - 8) {
                 const char *q = custom;
-                while (*q && nl < 2) {
-                    const char *start = q;
-                    int used = 0;
-                    while (*q) {
-                        const char *before = q;
-                        uint16_t cp = next_cp(&q);
-                        int step = (cp < 0x80 || cp == 0x00B0) ? 8 : 17;
-                        if (used + step > avail) { q = before; break; }
-                        used += step;
+                int used = 0;
+                char clipped[96];   /* 局部：draw_info 可能被多任务调用，static 会重入踩踏 */
+                size_t k = 0;
+                while (*q && k < sizeof(clipped) - 4) {
+                    const char *before = q;
+                    uint16_t cp = next_cp(&q);
+                    int step = (cp < 0x80) ? 8 : 12;
+                    if (used + step > ESL_W - 8) {
+                        break;
                     }
-                    int len = (int)(q - start);
-                    if (len <= 0) { break; }
-                    if (len > (int)sizeof(lines[0]) - 1) { len = (int)sizeof(lines[0]) - 1; }
-                    memcpy(lines[nl], start, (size_t)len);
-                    lines[nl][len] = '\0';
-                    nl++;
+                    used += step;
+                    size_t n = (size_t)(q - before);
+                    memcpy(clipped + k, before, n);
+                    k += n;
                 }
-                for (int i = 0; i < nl; i++) {
-                    int w = text_w(lines[i]);
-                    text(lines[i], (ESL_W - w) / 2, y + i * 18, INK_BLACK);
-                }
-                y += nl * 18;
+                clipped[k] = '\0';
+                text12(clipped, (ESL_W - used) / 2, 88, INK_BLACK);
+            } else {
+                text12(custom, (ESL_W - cw) / 2, 88, INK_BLACK);
             }
         }
-        if ((s_opts & ESL_OPT_WEATHER) && tw.weather_valid && y <= 107) {
-            /* 天气词 + 温度 + 湿度：太长就逐字削减天气词，保证整行不越界。
-               y<=107 保证 16px 行底不超过 123（底部黑边从 124 起）；
-               一言折两行后 y 会到 110，此时空间不足就跳过天气行，避免压边。 */
-            const char *d = (tw.desc && tw.desc[0]) ? tw.desc : time_weather_wmo_text(tw.code);
-            char line[96], dcut[24];
-            int dn = 8;
-            for (;;) {
-                utf8_head(d, dcut, sizeof(dcut), dn);
-                snprintf(line, sizeof(line), "%s %d°C HUM %d", dcut, tw.temp_c, tw.humidity);
-                if (text_w(line) <= ESL_W - 8 || dn <= 1) {
-                    break;
-                }
-                dn--;
+        if (s_opts & ESL_OPT_WEATHER) {
+            if ((s_opts & ESL_OPT_WEATHER) && tw.weather_valid) {
+                snprintf(buf, sizeof(buf), "%dC HUM %d", tw.temp_c, tw.humidity);
+                int w = text12_w(buf);
+                text12(buf, (ESL_W - w) / 2, 104, INK_BLACK);
             }
-            int w = text_w(line);
-            text(line, (ESL_W - w) / 2, y, INK_BLACK);
-            y += 16;
         }
         if ((s_opts & ESL_OPT_SUN) && tw.daily_valid && tw.sunrise[0]) {
             snprintf(buf, sizeof(buf), "日出%s 日落%s", tw.sunrise, tw.sunset);
             int w = text12_w(buf);
-            int sy = y;
-            if (sy > 110) { sy = 110; }   /* 12px 高：110..121，避开底部黑边(124) */
-            text12(buf, (ESL_W - w) / 2, sy, INK_BLACK);
+            text12(buf, (ESL_W - w) / 2, 116, INK_BLACK);
         }
         return;
     }
@@ -1199,7 +1069,7 @@ static void draw_info(void)
 
     if (tw.time_valid) {
         for (int week = 0; week < 3; week++) {
-            int yb = y0 + 22 + week * 20 + 2;   /* 行距 20：三周 66/86/106，末行 106..121 不压底部黑边(124) */
+            int yb = y0 + 22 + week * 22 + 2;
             int delta0 = (week - 1) * 7 - wdi;
             for (int d = 0; d < 7; d++) {
                 int yy = tw.year, mm = tw.month, dd = tw.day;
@@ -1239,12 +1109,11 @@ static void draw_info(void)
 
     /* ---------------- 右下角天气面板 ----------------
        竖分隔线 + 图标(32) + 温度(16px) + 天气(12px) + 湿度/明天(12px)
-       字库只有 ASCII + 汉字，没有 °：温度行和 HUM 行的 ° 都是手绘小圈 */
+       注意：字库只有 ASCII + 汉字，没有 ° 符号，温度写成 "14C" */
     {
         const int px0 = 172;              /* 面板左边界（日历 7 列 x24 到 170） */
         const int py0 = 42;
-        const int pw = ESL_W - px0;   /* 124 */
-        const int pw_use = (ESL_W - 4) - px0;   /* 120：扣掉右侧 4px 黑边后的可用宽度 */
+        const int pw = ESL_W - px0;   /* 124 */       /* 面板宽度 124 */
 
         /* 细竖线，把日历和天气分开 */
         for (int y = py0; y < ESL_H - 2; y++) {
@@ -1274,18 +1143,7 @@ static void draw_info(void)
                     bw += 16;                    /* ASCII 放大 2 倍后 16px/字 */
                 }
                 text_big(tb, px0 + 4, py0 + 2, INK_BLACK, 2);
-                /* 度符号：字库没有 °，手绘 6x6 空心圈贴在大字右上，再接 C */
-                int dx = px0 + 4 + bw + 2;
-                for (int r = 0; r < 6; r++) {
-                    for (int c = 0; c < 6; c++) {
-                        bool on = (r == 0 || r == 5) ? (c >= 1 && c <= 4)
-                                                     : (c == 0 || c == 5);
-                        if (on) {
-                            put_px(dx + c, py0 + 2 + r, false);
-                        }
-                    }
-                }
-                text("C", dx + 7, py0 + 18, INK_BLACK);
+                text("C", px0 + 4 + bw + 2, py0 + 18, INK_BLACK);
             }
 
             /* 天气词（16px，坏天气红色），左下方 */
@@ -1341,7 +1199,7 @@ static void draw_info(void)
                     snprintf(s2, sizeof(s2), "日落--:--");
                 }
                 int w1 = text12_w(s1), w2 = text12_w(s2);
-                if (w1 + w2 + 2 > pw_use) {
+                if (w1 + w2 + 2 > pw) {
                     /* 还是太宽：标签缩成一个字，保证不撞边 */
                     if (ok1) {
                         snprintf(s1, sizeof(s1), "升%d:%02d", sh, sm);
@@ -1356,17 +1214,12 @@ static void draw_info(void)
                     w1 = text12_w(s1);
                     w2 = text12_w(s2);
                 }
-                /* 用 pw_use（已扣掉右侧 4px 黑边）居中，否则会压到右黑边 */
-                int x1 = px0 + (pw_use - (w1 + w2 + 2)) / 2;
-                if (x1 + w1 + 2 + w2 > px0 + pw_use) {   /* 右边界保护 */
-                    x1 = px0 + pw_use - (w1 + w2 + 2);
-                }
+                int x1 = px0 + (pw - (w1 + w2 + 2)) / 2;
                 if (x1 < px0 + 1) {
                     x1 = px0 + 1;
                 }
-                /* 上移 2px：行底 121，离底部黑边(124)留 2px 空隙 */
-                text12(s1, x1, py0 + 68, INK_BLACK);
-                text12(s2, x1 + w1 + 2, py0 + 68, INK_BLACK);
+                text12(s1, x1, py0 + 70, INK_BLACK);
+                text12(s2, x1 + w1 + 2, py0 + 70, INK_BLACK);
             }
             }
         } else {
@@ -1450,14 +1303,9 @@ static void fail_cleanup(const char *msg)
 
     /* 价签的 BLE 偶尔会漏答（MTU 交换或者第一次图片写 30 秒没回）。
        这种失败整轮重试通常能成功，别一次就把整次推送判死 */
-    portENTER_CRITICAL(&s_ble_lock);
-    bool can_retry = (msg && s_retry_left > 0 && s_stack_holds == 0 &&
-        s_state != ESL_DONE && ble_hs_synced());
-    if (can_retry) {
+    if (msg && s_retry_left > 0 && s_stack_holds == 0 &&
+        s_state != ESL_DONE && ble_hs_synced()) {
         s_retry_left--;
-    }
-    portEXIT_CRITICAL(&s_ble_lock);
-    if (can_retry) {
         ESP_LOGW(TAG, "%s，3 秒后整轮重试（还剩 %d 次）", msg, s_retry_left);
         set_status(ESL_CONNECTING, "重试中");
         /* 给这一轮重试重新计时，否则断链事件丢失后没有任何兜底 */
@@ -2537,13 +2385,11 @@ bool esl_ble_stack_up(void) { return s_stack_owned; }
 /* 别的组件（如标签扫描）占着协议栈时，别让 main 把它拆了 */
 void esl_ble_stack_hold(bool on)
 {
-    portENTER_CRITICAL(&s_ble_lock);
     if (on) {
         s_stack_holds++;
     } else if (s_stack_holds > 0) {
         s_stack_holds--;
     }
-    portEXIT_CRITICAL(&s_ble_lock);
 }
 
 void esl_ble_release(void)

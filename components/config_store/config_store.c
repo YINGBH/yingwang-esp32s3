@@ -41,7 +41,6 @@ static void ensure_strings_nul(app_settings_t *c)
     c->deco_tag[sizeof(c->deco_tag) - 1] = '\0';
     c->esl_text[sizeof(c->esl_text) - 1] = '\0';
     c->esl_text_long[sizeof(c->esl_text_long) - 1] = '\0';
-    c->stock_code[sizeof(c->stock_code) - 1] = '\0';
 }
 
 static void cfg_lock(void)
