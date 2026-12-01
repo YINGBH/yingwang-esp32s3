@@ -4717,6 +4717,22 @@ static void daily_hito_task(void *arg)
     vTaskDelete(NULL);
 }
 
+/* 是否在每日认证窗口 06:00~07:30（本地时间 UTC+8）。
+   对齐上游 v2.27.25「确保 6 点必过」。 */
+static bool in_daily_login_window(void)
+{
+    time_t now = time(NULL);
+    if (now < 1600000000L) {
+        return false;
+    }
+    /* 与 daily_login_check 一致：UTC+8 手动算，避免 TZ 未设时判错钟点 */
+    time_t local_t = now + 8 * 3600;
+    struct tm tm_now;
+    gmtime_r(&local_t, &tm_now);
+    int m = tm_now.tm_hour * 60 + tm_now.tm_min;
+    return (m >= 6 * 60 && m < 7 * 60 + 30);
+}
+
 static void daily_login_check(void)
 {
     time_t now = time(NULL);
@@ -4738,22 +4754,36 @@ static void daily_login_check(void)
     if (s_last_login_day == day) {
         return;                     /* 今天已经登过 */
     }
-    /* 每天 6:00 开始尝试，失败每 5 分钟重试一次，直到成功。
-       6:00~7:30 有 18 次机会，覆盖路由器开机误差和 WiFi 抖动。 */
-    if (tm_now.tm_hour < 6) {
+    /* 「6 点必过」节律（对齐上游 v2.27.25）：
+       - 时间精确 + 06:00~07:30 窗口 → 每 3 分钟重试（约 30 次机会）
+       - 时间不精确（RTC 掉电，判不准钟点）→ 每 8 分钟兜底，防漏登
+       - 其它时间 → 每 30 分钟缓慢重试 */
+    bool exact = time_weather_is_exact();
+    bool in_win = in_daily_login_window();
+    int64_t cadence_ms;
+    if (!exact) {
+        cadence_ms = 8 * 60 * 1000;
+    } else if (in_win) {
+        cadence_ms = 3 * 60 * 1000;
+    } else {
+        cadence_ms = 30 * 60 * 1000;
+    }
+    /* 时间精确且还没到 6 点：不主动登（避免半夜白折腾；22:00-06:00 还关着 WiFi） */
+    if (exact && tm_now.tm_hour < 6) {
         return;
     }
-    /* 失败后每 5 分钟重试一次：6 点路由器可能还没起来，
-       或者关联要等一会儿，不能试一次就放弃一整天 */
     int64_t now_ms = esp_timer_get_time() / 1000;
-    if (s_last_login_try_ms != 0 && now_ms - s_last_login_try_ms < 5 * 60 * 1000) {
+    if (s_last_login_try_ms != 0 && now_ms - s_last_login_try_ms < cadence_ms) {
         return;
     }
-    if (login_backoff_active()) {
-        return;                     /* 自动登录正在退避，别刷门户 */
+    /* 只有「时间精确且不在窗口内」才受失败退避限制；
+       窗口内 / 时间不精确时一律继续试，保证 6 点这段不被 1800 秒退避卡死 */
+    if (login_backoff_active() && exact && !in_win) {
+        return;
     }
     s_last_login_try_ms = now_ms;
-    ESP_LOGW(TAG, "每日登录：今天(%d)还没成功登录过，主动认证一次", day);
+    ESP_LOGW(TAG, "每日登录：今天(%d)还没成功登录过，主动认证一次（%s）",
+             day, !exact ? "时间不精确·兜底" : (in_win ? "6点窗口内·绕退避" : "常规重试"));
     s_force_auth = true;
     app_state_request(APP_ACT_RETRY);
 }
