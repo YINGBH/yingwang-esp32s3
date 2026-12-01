@@ -1798,7 +1798,7 @@ static void draw_weather_icon(int ox, int oy, int code, const uint16_t *bg_pixel
     const uint16_t SUN = 0xFE60, CLOUD = 0xCE79, RAIN = 0x4D5F, SNOW = 0xE71C;
 
     bool rain = (code >= 51 && code <= 67) || (code >= 80 && code <= 82) || code >= 95;
-    bool snow = (code >= 71 && code <= 77);
+    bool snow = (code >= 71 && code <= 77) || (code >= 85 && code <= 86);  /* 含阵雪 85/86 */
     bool cloudy = (code >= 2 && code <= 48) || rain || snow;
     bool sun = (code <= 1);
 
@@ -4296,7 +4296,7 @@ static void app_mem_tidy(const char *why)
 /* 返回：这次登录是否成功（OK 或 ALREADY）。
    调用方（force_auth 分支）要靠它决定要不要补 mark_login_done /
    刷新"最近联网"时间戳，不能靠猜。 */
-static bool do_login_round(const portal_wlan_t *w)
+static bool do_login_round_ex(const portal_wlan_t *w, bool count_backoff)
 {
     ESP_LOGI(TAG, "需要登录 (user_ip=%s ac_ip=%s)", w->wlan_user_ip, w->wlan_ac_ip);
     snprintf(s_last_ac, sizeof(s_last_ac), "%s", w->wlan_ac_ip);
@@ -4309,7 +4309,11 @@ static bool do_login_round(const portal_wlan_t *w)
     portal_login_t r = portal_login(cfg.user, cfg.password, w, msg, sizeof(msg));
     bool ok = (r == PORTAL_LOGIN_OK || r == PORTAL_LOGIN_ALREADY);
 
-    login_note_result(ok);
+    /* 确认循环里的补登不能参与退避记账：否则 10 次失败挤在 30 秒内
+       把退避一次性顶到 1800 秒，之后 30 分钟不再登录。整轮只记一次。 */
+    if (count_backoff) {
+        login_note_result(ok);
+    }
     if (ok) {
         /* 强制登录（AUTH 命令 / BOOT 三连按）不经过探测的"离线→在线"判断，
            原来这种情况统计里不记，出现"明明登录成功但今日成功 0"。
@@ -4347,6 +4351,12 @@ static bool do_login_round(const portal_wlan_t *w)
     /* 登录流程结束：把残留连接放掉，顺手记一下内存状况 */
     app_mem_tidy("登录后");
     return ok;
+}
+
+/* 常规入口：参与退避记账 */
+static bool do_login_round(const portal_wlan_t *w)
+{
+    return do_login_round_ex(w, true);
 }
 
 /* 老版本的 app_config.h 里没有这三项：给个兜底，升级后不至于编译不过 */
@@ -5550,7 +5560,7 @@ void app_main(void)
             }
             if (pr2 == PORTAL_NEED_LOGIN) {
                 ESP_LOGI(TAG, "又冒出门户，再登一次（第 %d 次）", i + 1);
-                do_login_round(&tmp);
+                do_login_round_ex(&tmp, false);   /* 不参与退避记账，整轮算一次 */
             }
             vTaskDelay(pdMS_TO_TICKS(3000));
         }

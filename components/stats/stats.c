@@ -78,23 +78,19 @@ static bool flush_pending_into(stats_day_t *d)
     return moved;
 }
 
-/* 读路径也补记一次。
-   原来只有"下一次 bump"才会把挂起的搬进今天，若当天再没有别的认证事件，
-   GET 里的 today_ok 会一直显示 0（实测见过：日志登录成功，页面还是 0）。
-   现在只要有人读统计，就先把挂起的落账。 */
-static void flush_pending_if_any(void)
+/* 读路径也补记一次。返回是否真的搬了——纯内存操作，可在临界区内调用。
+   注意：绝不能在这里打日志/启动 esp_timer（会在关中断的临界区内拿锁死锁），
+   重操作由调用方在 portEXIT_CRITICAL 之后做。 */
+static bool flush_pending_if_any(void)
 {
     if (!s_loaded) {
-        return;
+        return false;
     }
     if (s_pending[0] == 0 && s_pending[1] == 0 && s_pending[2] == 0) {
-        return;                 /* 没有挂起就不碰槽位，避免凭空建一天的空记录 */
+        return false;               /* 没有挂起就不碰槽位 */
     }
     stats_day_t *d = slot_for_today();
-    if (flush_pending_into(d)) {
-        ESP_LOGI(TAG, "补记挂起的统计（对时前发生的认证事件）");
-        schedule_save();
-    }
+    return flush_pending_into(d);
 }
 
 static void flush_cb(void *arg)
@@ -201,7 +197,7 @@ void stats_today(uint16_t *ok, uint16_t *fail, uint16_t *drop)
        先算出 today，再进临界区做纯数组访问。 */
     uint32_t today = today_key();
     portENTER_CRITICAL(&s_stats_mux);
-    flush_pending_if_any();        /* 读之前先把挂起的落账 */
+    bool moved = flush_pending_if_any();        /* 读之前先把挂起的落账（纯内存） */
     stats_day_t *d = NULL;
     for (int i = 0; i < STATS_DAYS; i++) {
         if (today != 0 && s_days[i].day == today) {
@@ -211,6 +207,10 @@ void stats_today(uint16_t *ok, uint16_t *fail, uint16_t *drop)
     }
     uint16_t o = d ? d->ok : 0, f = d ? d->fail : 0, dr = d ? d->drop : 0;
     portEXIT_CRITICAL(&s_stats_mux);
+    if (moved) {
+        ESP_LOGI(TAG, "补记挂起的统计（对时前发生的认证事件）");
+        schedule_save();            /* 重操作必须在临界区外 */
+    }
     if (ok)   *ok = o;
     if (fail) *fail = f;
     if (drop) *drop = dr;
@@ -219,7 +219,7 @@ void stats_today(uint16_t *ok, uint16_t *fail, uint16_t *drop)
 void stats_week(uint32_t *ok, uint32_t *fail, uint32_t *drop)
 {
     portENTER_CRITICAL(&s_stats_mux);
-    flush_pending_if_any();        /* 周合计也别漏掉挂起的那一次 */
+    bool moved = flush_pending_if_any();        /* 周合计也别漏掉挂起的那一次 */
     uint32_t o = 0, f = 0, dr = 0;
     for (int i = 0; i < STATS_DAYS; i++) {
         o += s_days[i].ok;
@@ -227,6 +227,10 @@ void stats_week(uint32_t *ok, uint32_t *fail, uint32_t *drop)
         dr += s_days[i].drop;
     }
     portEXIT_CRITICAL(&s_stats_mux);
+    if (moved) {
+        ESP_LOGI(TAG, "补记挂起的统计（对时前发生的认证事件）");
+        schedule_save();
+    }
     if (ok)   *ok = o;
     if (fail) *fail = f;
     if (drop) *drop = dr;

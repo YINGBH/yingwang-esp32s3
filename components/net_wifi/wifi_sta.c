@@ -67,6 +67,7 @@ static const char *kDnsCand[] = {
 #define DNS_CAND_N ((int) (sizeof(kDnsCand) / sizeof(kDnsCand[0])))
 static int s_dns_rot = 0;
 static char s_dhcp_dns[20] = { 0 };   /* DHCP 下发的 DNS，优先用它（校园网关 DNS 才能解析门户） */
+static int s_dns_lock_escape = 0;     /* DNS 网关锁定逃生计数：连续失败多次后试公共 DNS */
 
 const char *wifi_sta_dns_name(void)
 {
@@ -123,21 +124,29 @@ static void dns_apply_rot(void)
 /* 换下一个候选 DNS（主循环在解析失败时调用） */
 void wifi_sta_dns_rotate(void)
 {
-    /* 校园/路由器网络：公共 DNS 常被封，只要存在网关就固定用网关/DHCP DNS，
-       不要轮换到 223.5.5.5 等公共 DNS——否则 getaddrinfo 全 202，
-       探测误判掉线、验证码接口连不上、每日认证失败。 */
+    /* 校园/路由器网络：公共 DNS 常被封，优先用网关/DHCP DNS。
+       但如果网关 DNS 自己也挂了（返回错误应答/污染），锁死会永远无法恢复——
+       所以留逃生阀：连续 N 次轮换调用后允许突破锁定，试公共 DNS。 */
+    bool locked = false;
     if (s_netif != NULL) {
         esp_netif_ip_info_t ipi;
         if (esp_netif_get_ip_info(s_netif, &ipi) == ESP_OK && ipi.gw.addr != 0) {
-            s_dns_rot = 0;
-            dns_apply_rot();
-            ESP_LOGW(TAG, "DNS 固定为网关/DHCP: %s", wifi_sta_dns_name());
-            return;
+            if (s_dns_lock_escape < 3) {
+                s_dns_rot = 0;
+                dns_apply_rot();
+                s_dns_lock_escape++;
+                locked = true;
+                ESP_LOGW(TAG, "DNS 固定为网关/DHCP: %s（第%d次，满3次将试公共DNS）",
+                         wifi_sta_dns_name(), s_dns_lock_escape);
+            }
+            /* 逃生：连续 3 次都是网关 DNS 还失败，往下轮换 */
         }
     }
-    s_dns_rot = (s_dns_rot + 1) % DNS_CAND_N;
-    dns_apply_rot();
-    ESP_LOGW(TAG, "DNS 换到：%s", wifi_sta_dns_name());
+    if (!locked) {
+        s_dns_rot = (s_dns_rot + 1) % DNS_CAND_N;
+        dns_apply_rot();
+        ESP_LOGW(TAG, "DNS 换到：%s", wifi_sta_dns_name());
+    }
 }
 
 void wifi_sta_dns_set(int idx)
@@ -251,7 +260,9 @@ static void event_handler(void *arg, esp_event_base_t base,
         /* 拿到 IP 后再确认一次关闭省电：开机那次设置常被驱动忽略 */
         esp_wifi_set_ps(WIFI_PS_NONE);
         /* 记录路由器通过 DHCP 下发的 DNS（在固件覆盖之前读，优先用它）。
-           校园网封公共 DNS，只有网关下发的 DNS 能解析门户域名。 */
+           校园网封公共 DNS，只有网关下发的 DNS 能解析门户域名。
+           先清零：新网络不发 DNS 时不能沿用上一个网络的旧值。 */
+        s_dhcp_dns[0] = '\0';
         {
             esp_netif_dns_info_t di;
             memset(&di, 0, sizeof(di));
@@ -269,6 +280,7 @@ static void event_handler(void *arg, esp_event_base_t base,
            apply_dns_only 里连着 3 次 —— 实测把 sys_evt 的栈压到只剩 328 字节，
            离溢出只差一次稍深一点的调用。改成置标志，由主任务去补。 */
         s_dns_dirty = true;
+        s_dns_lock_escape = 0;      /* 新连接：DNS 锁定逃生计数重新开始 */
         s_retry = 0;
         s_fail_streak = 0;
         s_connecting = false;

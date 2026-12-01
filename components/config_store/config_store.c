@@ -177,15 +177,22 @@ const char *config_esl_text(const app_settings_t *c)
 
 const app_settings_t *config_store_get(void)
 {
-    /* 注意：这里不能用 C11 __thread/TLS——ESP-IDF 在 app 启动早期初始化
-       TLS 时会撑爆 ipc0 任务栈（实测 stack overflow 反复重启）。
-       改用静态快照 + 锁：跨任务读到的可能是别的任务刚拷的快照，
-       但快照内容同一时刻是一致的（不会读到半新半旧的字段），且不崩。 */
-    static app_settings_t snap;
+    /* 不能用 C11 __thread（ESP-IDF app 启动早期初始化 TLS 撑爆 ipc0 栈）。
+       也不能用单个 static snap——所有任务共享它，A 拿着指针读的时候
+       B 再调用 get 会覆盖同一块内存，大结构体赋值会撕裂。
+
+       双缓冲：每次 get 写入另一块 buffer 并原子切换索引。
+       同一任务连续两次 get 之间若穿插别的任务 get，指针可能变，
+       但至少单个调用者拿到后读的是一整块一致快照（不会被并发写入撕裂）。 */
+    static app_settings_t s_snaps[2];
+    static volatile int s_snap_idx = 0;
     cfg_lock();
-    snap = s_cfg;
+    int next = 1 - s_snap_idx;
+    s_snaps[next] = s_cfg;
+    s_snap_idx = next;
+    const app_settings_t *out = &s_snaps[next];
     cfg_unlock();
-    return &snap;
+    return out;
 }
 
 void config_store_snapshot(app_settings_t *out)
