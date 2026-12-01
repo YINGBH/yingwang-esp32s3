@@ -235,7 +235,7 @@ static volatile int      s_boot_pressed = 0;
 static char              s_last_ac[48] = "";
 
 /* 离线多久就重启（连不上 WiFi 时的自愈） */
-#define OFFLINE_REBOOT_MS  (5LL * 60 * 1000)   /* 实测按复位就能恢复，5 分钟连不上直接重启 */
+#define OFFLINE_REBOOT_MS  (10LL * 60 * 1000)  /* 连不上 10 分钟才主动重连（原 5 分钟太急，频繁重连反而被 AP 限流） */
 
 /* ---- 电源管理状态（ui_task 和按键回调都要用，放在前面）---- */
 static volatile int64_t s_last_input_ms = 0;   /* 最近一次按键时刻 */
@@ -5277,7 +5277,7 @@ void app_main(void)
                    重连 WiFi 让 DHCP 重新下发 DNS。连续失败 >=3 次（约几分钟）
                    才动手，且 5 分钟内只做一次，避免扰动 lwIP dns 表。
                    置 s_dns_auth_pending：等 DNS 恢复后自动补登一次。 */
-                if (s_dns_fail_n >= 3 && nowd - s_last_dns_reconnect_ms > 5 * 60 * 1000) {
+                if (s_dns_fail_n >= 3 && nowd - s_last_dns_reconnect_ms > 15 * 60 * 1000) {
                     s_last_dns_reconnect_ms = nowd;
                     s_dns_auth_pending = true;
                     ESP_LOGW(TAG, "DNS 连续失败，重连 WiFi 刷新 DNS，恢复后自动补登");
@@ -5296,10 +5296,13 @@ void app_main(void)
                 s_last_ok_probe_ms = nowm;
             }
             int64_t no_ok_ms = nowm - s_last_ok_probe_ms;
-            if (wifi_sta_ip()[0] != '\0' && no_ok_ms > 3 * 60 * 1000) {
+            /* 这里原来 3 分钟就主动重连，太激进：探测偶发慢（DNS 4s 超时×4站点）
+               就会被误判成"WiFi 掉了"，屏幕频繁闪"掉线重连"。放宽到 10 分钟，
+               让 ESP-IDF 自己的关联恢复先起作用，应用层不要抢着断线。 */
+            if (wifi_sta_ip()[0] != '\0' && no_ok_ms > 10 * 60 * 1000) {
                 ESP_LOGE(TAG, "已 %lld 秒没有探测成功，主动重连 WiFi",
                          (long long) (no_ok_ms / 1000));
-                s_last_ok_probe_ms = nowm;      /* 再来一轮 3 分钟 */
+                s_last_ok_probe_ms = nowm;      /* 再来一轮 10 分钟 */
                 s_stuck_cnt++;
                 /* 只重连，不重启：
                    重启会让板子陷入"刚连上又重启"的循环，反而永远连不上。 */
@@ -5549,7 +5552,7 @@ void app_main(void)
             s_net_was_down = true;      /* 记下来：等外网恢复时清退避 */
             if (wifi_sta_ip()[0] != '\0') {
                 s_stuck_cnt++;
-                if (s_stuck_cnt == 8) {
+                if (s_stuck_cnt == 20) {
                     ESP_LOGW(TAG, "连续 %d 次有 IP 却不通，主动重连 WiFi", s_stuck_cnt);
                     wifi_sta_force_reconnect();
                 } else if (s_stuck_cnt >= 40) {
