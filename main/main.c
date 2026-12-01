@@ -138,6 +138,10 @@ static int64_t s_last_net_ok_ms = 0;    /* 上次"外网确实通"（探测到�
 static bool s_net_was_down = false;     /* 刚经历过"有 IP 但外网不通"，用于恢复时清退避 */
 static int64_t s_last_dns_fix_ms = 0;   /* 上次重设 DNS 的时间 */
 static int s_dns_fail_n = 0;            /* DNS 连续失败次数（决定退避档位） */
+/* DNS自救：DNS 长期失败 → 重连WiFi刷新DNS → 恢复后自动补登一次。
+   s_dns_auth_pending 在重连成功后置位，由下面探测成功后消费。 */
+static bool     s_dns_auth_pending = false;
+static int64_t  s_last_dns_reconnect_ms = 0;  /* 上次因DNS失败而重连的时刻（防抖） */
 static int64_t s_online_since_ms = 0;  /* 本次进入"已认证"的时刻 */
 static int               s_boot3_cnt = 0;      /* 状态页连按 BOOT 计数 */
 static int64_t           s_boot3_ms = 0;       /* 上次按的时间 */
@@ -5256,6 +5260,17 @@ void app_main(void)
                 ESP_LOGW(TAG, "检测到 DNS 解析失败（连续 %d 次），换下一个候选，下次至少等 %d 秒",
                          s_dns_fail_n, dns_backoff_s[bi]);
                 wifi_sta_dns_rotate();
+
+                /* DNS 自救：轮换候选解决不了（公共DNS被封/网关DNS失效）时，
+                   重连 WiFi 让 DHCP 重新下发 DNS。连续失败 >=3 次（约几分钟）
+                   才动手，且 5 分钟内只做一次，避免扰动 lwIP dns 表。
+                   置 s_dns_auth_pending：等 DNS 恢复后自动补登一次。 */
+                if (s_dns_fail_n >= 3 && nowd - s_last_dns_reconnect_ms > 5 * 60 * 1000) {
+                    s_last_dns_reconnect_ms = nowd;
+                    s_dns_auth_pending = true;
+                    ESP_LOGW(TAG, "DNS 连续失败，重连 WiFi 刷新 DNS，恢复后自动补登");
+                    wifi_sta_force_reconnect();
+                }
             }
         }
 
@@ -5351,6 +5366,12 @@ void app_main(void)
             if (s_net_was_down) {
                 s_net_was_down = false;
                 login_note_net_ok();
+            }
+            /* DNS自救：探测在线说明 DNS 已恢复。账号本来就在线（不需要登录），
+               撤销 pending，避免挂到下次真的需要登录时误触发。 */
+            if (s_dns_auth_pending) {
+                s_dns_auth_pending = false;
+                ESP_LOGI(TAG, "DNS 已恢复，当前已在线，无需补登");
             }
             mark_login_done();      /* 已在线 = 今天的登录任务已完成 */
 
@@ -5538,6 +5559,14 @@ void app_main(void)
         if (s_net_was_down) {
             s_net_was_down = false;
             login_note_net_ok();
+        }
+        /* DNS 自救的收尾：之前因 DNS 挂而重连过 WiFi，现在探测到门户页
+           （DNS 已恢复、确实需要登录）。清掉之前 DNS 失败期间累积的登录退避，
+           否则这一轮会被 1800 秒退避挡住，自动登录要等半小时。 */
+        if (s_dns_auth_pending) {
+            s_dns_auth_pending = false;
+            ESP_LOGW(TAG, "DNS 已恢复且需要登录，清除登录退避，立即自动补登");
+            login_note_net_ok();        /* 等效"网络恢复"，清 s_login_fail_streak */
         }
         if (login_backoff_active()) {
             /* 退避中：只显示状态，不再提交，等退避时间到 */
