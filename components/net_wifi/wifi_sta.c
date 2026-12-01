@@ -66,6 +66,7 @@ static const char *kDnsCand[] = {
 };
 #define DNS_CAND_N ((int) (sizeof(kDnsCand) / sizeof(kDnsCand[0])))
 static int s_dns_rot = 0;
+static char s_dhcp_dns[20] = { 0 };   /* DHCP 下发的 DNS，优先用它（校园网关 DNS 才能解析门户） */
 
 const char *wifi_sta_dns_name(void)
 {
@@ -87,9 +88,12 @@ static void dns_apply_rot(void)
     esp_netif_dns_info_t d = { 0 };
     d.ip.type = ESP_IPADDR_TYPE_V4;
 
-    /* 主 DNS */
+    /* 主 DNS：校园网里公共 DNS 常被封（getaddrinfo=202），
+       优先用路由器 DHCP 下发的 DNS；没有才用网关/公共。 */
     if (s_dns_rot == 0) {
-        if (!got_gw) {
+        if (s_dhcp_dns[0] != '\0') {
+            d.ip.u_addr.ip4.addr = esp_ip4addr_aton(s_dhcp_dns);
+        } else if (!got_gw) {
             s_dns_rot = 1;                  /* 没网关就直接用阿里 */
         } else {
             d.ip.u_addr.ip4.addr = ipi.gw.addr;
@@ -119,6 +123,18 @@ static void dns_apply_rot(void)
 /* 换下一个候选 DNS（主循环在解析失败时调用） */
 void wifi_sta_dns_rotate(void)
 {
+    /* 校园/路由器网络：公共 DNS 常被封，只要存在网关就固定用网关/DHCP DNS，
+       不要轮换到 223.5.5.5 等公共 DNS——否则 getaddrinfo 全 202，
+       探测误判掉线、验证码接口连不上、每日认证失败。 */
+    if (s_netif != NULL) {
+        esp_netif_ip_info_t ipi;
+        if (esp_netif_get_ip_info(s_netif, &ipi) == ESP_OK && ipi.gw.addr != 0) {
+            s_dns_rot = 0;
+            dns_apply_rot();
+            ESP_LOGW(TAG, "DNS 固定为网关/DHCP: %s", wifi_sta_dns_name());
+            return;
+        }
+    }
     s_dns_rot = (s_dns_rot + 1) % DNS_CAND_N;
     dns_apply_rot();
     ESP_LOGW(TAG, "DNS 换到：%s", wifi_sta_dns_name());
@@ -234,6 +250,17 @@ static void event_handler(void *arg, esp_event_base_t base,
         ESP_LOGI(TAG, "拿到 IP: " IPSTR, IP2STR(&e->ip_info.ip));
         /* 拿到 IP 后再确认一次关闭省电：开机那次设置常被驱动忽略 */
         esp_wifi_set_ps(WIFI_PS_NONE);
+        /* 记录路由器通过 DHCP 下发的 DNS（在固件覆盖之前读，优先用它）。
+           校园网封公共 DNS，只有网关下发的 DNS 能解析门户域名。 */
+        {
+            esp_netif_dns_info_t di;
+            memset(&di, 0, sizeof(di));
+            if (s_netif != NULL &&
+                esp_netif_get_dns_info(s_netif, ESP_NETIF_DNS_MAIN, &di) == ESP_OK &&
+                di.ip.u_addr.ip4.addr != 0) {
+                esp_ip4addr_ntoa(&di.ip.u_addr.ip4, s_dhcp_dns, sizeof(s_dhcp_dns));
+            }
+        }
         /* 重连后要把 DNS 再设一遍（只设 DNS，不动 IP：
            动 IP 会再次触发 GOT_IP，形成无限递归）。
 
