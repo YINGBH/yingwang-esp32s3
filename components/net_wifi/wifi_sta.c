@@ -68,6 +68,7 @@ static const char *kDnsCand[] = {
 };
 #define DNS_CAND_N ((int) (sizeof(kDnsCand) / sizeof(kDnsCand[0])))
 static int s_dns_rot = 0;
+static char s_dhcp_dns[20] = { 0 };   /* 路由器通过 DHCP 下发的 DNS（优先使用它） */
 
 const char *wifi_sta_dns_name(void)
 {
@@ -89,9 +90,11 @@ static void dns_apply_rot(void)
     esp_netif_dns_info_t d = { 0 };
     d.ip.type = ESP_IPADDR_TYPE_V4;
 
-    /* 主 DNS */
+    /* 主 DNS：优先用路由器 DHCP 下发的 DNS；没有才用网关/公共 */
     if (s_dns_rot == 0) {
-        if (!got_gw) {
+        if (s_dhcp_dns[0] != '\0') {
+            d.ip.u_addr.ip4.addr = esp_ip4addr_aton(s_dhcp_dns);
+        } else if (!got_gw) {
             s_dns_rot = 1;                  /* 没网关就直接用阿里 */
         } else {
             d.ip.u_addr.ip4.addr = ipi.gw.addr;
@@ -121,6 +124,17 @@ static void dns_apply_rot(void)
 /* 换下一个候选 DNS（主循环在解析失败时调用） */
 void wifi_sta_dns_rotate(void)
 {
+    /* 校园/路由器网络：公共 DNS 常被封，只要存在网关就固定用网关(DHCP)DNS，
+       不要轮换到 223.5.5.5 等公共 DNS（否则 getaddrinfo 全 202）。 */
+    if (s_netif != NULL) {
+        esp_netif_ip_info_t ipi;
+        if (esp_netif_get_ip_info(s_netif, &ipi) == ESP_OK && ipi.gw.addr != 0) {
+            s_dns_rot = 0;
+            dns_apply_rot();
+            ESP_LOGW(TAG, "DNS 固定为网关: %s", wifi_sta_dns_name());
+            return;
+        }
+    }
     s_dns_rot = (s_dns_rot + 1) % DNS_CAND_N;
     dns_apply_rot();
     ESP_LOGW(TAG, "DNS 换到：%s", wifi_sta_dns_name());
@@ -152,6 +166,15 @@ static void apply_dns_only(void)
     busy = false;
 }
 
+static volatile uint32_t s_conn_cnt = 0;
+static esp_err_t dbg_connect(const char *src)
+{
+    s_conn_cnt++;
+    ESP_LOGW(TAG, "CONNECT <- %s (#%u, connected=%d, connecting=%d, retry=%d)",
+             src, (unsigned) s_conn_cnt, (int) s_connected, (int) s_connecting, s_retry);
+    return esp_wifi_connect();
+}
+
 static void recon_cb(void *arg)
 {
     (void) arg;
@@ -163,7 +186,7 @@ static void recon_cb(void *arg)
        表现为"第 13 次重连"越敲越被 AP 限流。 */
     if (!s_connected && !s_connecting) {
         start_connect();
-        esp_err_t e = esp_wifi_connect();
+        esp_err_t e = dbg_connect("recon_cb");
         if (e != ESP_OK) {
             ESP_LOGW(TAG, "重连失败: %s", esp_err_to_name(e));
         }
@@ -190,30 +213,32 @@ static void event_handler(void *arg, esp_event_base_t base,
                           int32_t id, void *data)
 {
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
+        /* 连接前的 WiFi 参数（1Mbps 管理帧 / 伪装 MAC / 关省电 / 只 11bgn /
+           不活跃 60s）必须**无条件应用**。原来这些全写在"没有退避定时器"
+           的 else 分支里，而定时器在 esp_wifi_start() 之前就建好了，导致
+           正常启动时这段根本不执行——协议/inactive 一直是默认值。 */
+        if (s_rate_1m) {
+            esp_err_t re = esp_wifi_config_80211_tx_rate(WIFI_IF_STA, WIFI_PHY_RATE_1M_L);
+            ESP_LOGW(TAG, "锁定 1Mbps 发送: %s", esp_err_to_name(re));
+        }
+        /* 必须在 connect 之前改 MAC，否则会返回 ESP_ERR_WIFI_STATE */
+        if (s_mac_set) {
+            esp_err_t me = esp_wifi_set_mac(WIFI_IF_STA, s_mac);
+            ESP_LOGW(TAG, "应用伪装 MAC: %s", esp_err_to_name(me));
+        }
+        esp_wifi_set_ps(WIFI_PS_NONE);                 /* 关省电：不错过 AP 的包 */
+        esp_wifi_set_protocol(WIFI_IF_STA,
+                              WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
+        esp_wifi_set_inactive_time(WIFI_IF_STA, 60);   /* 不活跃 60 秒才断（默认 10） */
+        ESP_LOGI(TAG, "已关闭省电、只启用 11bgn、不活跃超时 60 秒");
+
         /* 一律走退避定时器，避免和正在进行的连接撞车 */
         if (s_recon_tmo) {
             esp_timer_stop(s_recon_tmo);
             esp_timer_start_once(s_recon_tmo, 1000);
         } else {
-            /* 管理帧先用 1Mbps：拥挤信道上认证/关联更容易成功 */
-            if (s_rate_1m) {
-                esp_err_t re = esp_wifi_config_80211_tx_rate(WIFI_IF_STA, WIFI_PHY_RATE_1M_L);
-                ESP_LOGW(TAG, "锁定 1Mbps 发送: %s", esp_err_to_name(re));
-            }
-            /* 必须在 connect 之前改 MAC，否则会返回 ESP_ERR_WIFI_STATE */
-            if (s_mac_set) {
-                esp_err_t me = esp_wifi_set_mac(WIFI_IF_STA, s_mac);
-                ESP_LOGW(TAG, "应用伪装 MAC: %s", esp_err_to_name(me));
-            }
-            /* 让 WiFi 尽量保持连接的三件套 */
-            esp_wifi_set_ps(WIFI_PS_NONE);                 /* 关省电：不错过 AP 的包 */
-            esp_wifi_set_protocol(WIFI_IF_STA,
-                                  WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
-            esp_wifi_set_inactive_time(WIFI_IF_STA, 60);   /* 不活跃 60 秒才断（默认 10） */
-            ESP_LOGI(TAG, "已关闭省电、只启用 11bgn、不活跃超时 60 秒");
-
             start_connect();
-            esp_wifi_connect();
+            dbg_connect("STA_START");
         }
 
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
@@ -229,7 +254,8 @@ static void event_handler(void *arg, esp_event_base_t base,
         s_fail_streak++;
         int reason = e ? e->reason : -1;
         s_last_reason = reason;
-        ESP_LOGW(TAG, "断开（reason=%d），第 %d 次重连", reason, s_retry);
+        ESP_LOGW(TAG, "断开 reason=%d (%s) 第 %d 次重连",
+                 reason, (reason == 8) ? "LOCAL_LEAVE" : "AP_OR_PROTO", s_retry);
 
         /* 按用户要求：**不再重启 WiFi 驱动**。
            原来连续 40 次失败会 esp_wifi_stop/start，但重启会重新走关联，
@@ -239,17 +265,21 @@ static void event_handler(void *arg, esp_event_base_t base,
             ESP_LOGW(TAG, "已连续失败 %d 次，继续按退避重连（不重启驱动）", s_fail_streak);
         }
 
-        /* 退避：5s → 10s → 20s → 30s → 60s 封顶。
-           原来 3.4 秒一次太密：华为路由器对反复关联失败的设备会临时限流，
-           越敲越被拒。放慢节奏让 AP 把坏状态过期掉。 */
-        static const uint32_t steps[] = { 5000, 10000, 20000, 30000, 60000 };
-        int idx = s_retry <= 1 ? 0 : (s_retry >= 5 ? 4 : s_retry - 1);
+        /* 温和退避：8s → 20s → 45s → 90s → 180s → 300s 封顶。
+           华为 AP 对反复关联失败的设备会临时限流（reason=2/4/203 正反馈），
+           节奏放得比原来更慢，给 AP 足够时间把坏状态过期掉；连续失败很多次
+           直接按 5 分钟一次，避免"越敲越被拒"。 */
+        static const uint32_t steps[] = { 8000, 20000, 45000, 90000, 180000, 300000 };
+        int idx = s_retry <= 1 ? 0 : (s_retry >= 6 ? 5 : s_retry - 1);
         uint32_t delay_ms = steps[idx];
+        if (s_fail_streak >= 30) {
+            delay_ms = 300000;      /* 长期连不上：5 分钟一次，等 AP 恢复 */
+        }
         if (s_recon_tmo != NULL) {
             esp_timer_stop(s_recon_tmo);
             esp_timer_start_once(s_recon_tmo, (uint64_t) delay_ms * 1000);
         } else {
-            esp_wifi_connect();
+            dbg_connect("disc_no_timer");   /* 退避定时器缺失时的立即重连 */
         }
 
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
@@ -257,6 +287,16 @@ static void event_handler(void *arg, esp_event_base_t base,
         ESP_LOGI(TAG, "拿到 IP: " IPSTR, IP2STR(&e->ip_info.ip));
         /* 拿到 IP 后再确认一次关闭省电：开机那次设置常被驱动忽略 */
         esp_wifi_set_ps(WIFI_PS_NONE);
+        /* 记录路由器通过 DHCP 下发的 DNS（在固件覆盖之前读，优先用它） */
+        {
+            esp_netif_dns_info_t di;
+            memset(&di, 0, sizeof(di));
+            if (esp_netif_get_dns_info(s_netif, ESP_NETIF_DNS_MAIN, &di) == ESP_OK &&
+                di.ip.u_addr.ip4.addr != 0) {
+                esp_ip4addr_ntoa(&di.ip.u_addr.ip4, s_dhcp_dns, sizeof(s_dhcp_dns));
+                ESP_LOGI(TAG, "DHCP/路由器下发 DNS = %s", s_dhcp_dns);
+            }
+        }
         /* 重连后要把 DNS 再设一遍（只设 DNS，不动 IP：
            动 IP 会再次触发 GOT_IP，形成无限递归）。
 
@@ -326,7 +366,8 @@ esp_err_t wifi_sta_start(const char *ssid, const char *password)
     ensure_recon_timer();      /* 必须先建好，否则断开时没有退避 */
     ESP_ERROR_CHECK(esp_wifi_start());
     esp_wifi_set_ps(WIFI_PS_NONE);   /* 关键：关模组省电，否则握手阶段射频打盹丢包 → reason=15 */
-    esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);   /* 拥挤 2.4G 强制 20MHz，减少同频/邻频干扰 */
+    /* 不再强制 HT20：本校园网 AP 为 HT40(2nd=1)，强制 20MHz 会造成
+       “能关联、能 DHCP，但到门户/公网的 TCP 不通(SYN 超时)”。恢复默认带宽。 */
 
     ESP_LOGI(TAG, "开始连接 %s", ssid);
     return ESP_OK;
@@ -443,7 +484,7 @@ esp_err_t wifi_sta_reload(const char *ssid, const char *password)
     }
     ensure_recon_timer();
     start_connect();
-    err = esp_wifi_connect();
+    err = dbg_connect("reconfigure");
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "重连失败: %s", esp_err_to_name(err));
         return err;
@@ -575,7 +616,7 @@ esp_err_t wifi_sta_scan_all(wifi_ap_record_t *out, uint16_t max, uint16_t *total
     s_paused = false;                /* 恢复自动重连 */
     if (!s_connected) {
         start_connect();
-        esp_wifi_connect();
+        dbg_connect("scan_all_end");
     }
     return err;
 }
