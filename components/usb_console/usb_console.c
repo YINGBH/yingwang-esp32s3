@@ -398,12 +398,12 @@ static void do_set(char *kv)
         utf8_strlcpy(cfg.wifi_ssid, val, sizeof(cfg.wifi_ssid));
         wifi_changed = true;
     } else if (strcmp(key, "pass") == 0 || strcmp(key, "wifi_pass") == 0) {
-        strlcpy(cfg.wifi_pass, val, sizeof(cfg.wifi_pass));
+        utf8_strlcpy(cfg.wifi_pass, val, sizeof(cfg.wifi_pass));  /* 中文密码不能截半个字符 */
         wifi_changed = true;
     } else if (strcmp(key, "user") == 0) {
-        strlcpy(cfg.user, val, sizeof(cfg.user));
+        utf8_strlcpy(cfg.user, val, sizeof(cfg.user));
     } else if (strcmp(key, "pwd") == 0 || strcmp(key, "portal_pass") == 0) {
-        strlcpy(cfg.password, val, sizeof(cfg.password));
+        utf8_strlcpy(cfg.password, val, sizeof(cfg.password));
     } else if (strcmp(key, "birthday") == 0) {
         /* 支持 10-31 / 10/31 / 1031 三种写法 */
         int m = 0, d = 0;
@@ -782,18 +782,15 @@ static void cli_task(void *arg)
             line[n] = '\0';
         }
         if (!line_complete) {
-            /* 行没收到结尾换行（连接断开/客户端只发了一半）：丢弃这半行，
-               否则会把残留字节当命令执行，或拼上下一条命令。 */
-            continue;
-        }
-        if (n >= sizeof(line) - 1 && line[n - 1] != '\n') {
-            /* 真的超过缓冲：丢掉这一行剩下的，回错 */
-            int ch;
-            while ((ch = fgetc(stdin)) != '\n' && ch != EOF) {
-                /* 丢弃 */
+            /* 行没收到结尾换行：可能是连接断开/客户端只发了一半，
+               也可能是真的超长（缓冲已满）。后者必须排空 stdin 到 \n，
+               否则残余字节会被下一条 fgets 当成新命令执行（如尾部含 REBOOT）。 */
+            if (n >= sizeof(line) - 1) {
+                int ch;
+                while ((ch = fgetc(stdin)) != '\n' && ch != EOF) { }
+                clearerr(stdin);
+                reply_err("too_long");
             }
-            clearerr(stdin);
-            reply_err("too_long");
             continue;
         }
         while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) {

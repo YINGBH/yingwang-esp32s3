@@ -72,9 +72,14 @@ def collect_extra_text():
             continue
         for ch in txt:
             o = ord(ch)
-            if (0x4E00 <= o <= 0x9FFF) or (0x3000 <= o <= 0x303F) or (0xFF00 <= o <= 0xFFEF):
-                if ch not in out:
-                    out.append(ch)
+            # 汉字/中文标点全角区 + 常用符号（°…℃·—等，天气页温度单位要用）。
+            # 原来只收 0x4E00../0x3000../0xFF00..，把 °(0xB0) …(0x2026)
+            # ℃(0x2103) 排除了，导致天气页 "12°C" 显示成 "12?C"。
+            # ASCII 32..126（含 ~）由 ascii 字库覆盖，这里跳过。
+            is_cjk = (0x4E00 <= o <= 0x9FFF) or (0x3000 <= o <= 0x303F) or (0xFF00 <= o <= 0xFFEF)
+            is_symbol = (o >= 0x00A0 and not (32 <= o <= 126))  # 非ASCII可打印符号
+            if (is_cjk or is_symbol) and not ch.isspace() and ch not in out:
+                out.append(ch)
         print(f"额外字库: {os.path.basename(path)} -> {len(out)} 字")
     return out
 

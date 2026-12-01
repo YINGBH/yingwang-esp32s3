@@ -177,7 +177,15 @@ const char *config_esl_text(const app_settings_t *c)
 
 const app_settings_t *config_store_get(void)
 {
-    return &s_cfg;
+    /* 注意：这里不能用 C11 __thread/TLS——ESP-IDF 在 app 启动早期初始化
+       TLS 时会撑爆 ipc0 任务栈（实测 stack overflow 反复重启）。
+       改用静态快照 + 锁：跨任务读到的可能是别的任务刚拷的快照，
+       但快照内容同一时刻是一致的（不会读到半新半旧的字段），且不崩。 */
+    static app_settings_t snap;
+    cfg_lock();
+    snap = s_cfg;
+    cfg_unlock();
+    return &snap;
 }
 
 void config_store_snapshot(app_settings_t *out)

@@ -172,8 +172,10 @@ static void portal_load_wlan(void)
     }
     loaded = true;
     portal_wlan_t tmp;
+    memset(&tmp, 0, sizeof(tmp));   /* 先清零：旧 blob 可能更短，尾部补 0 */
     size_t len = sizeof(tmp);
-    if (nvs_get_blob(h, PORTAL_NVS_KEY, &tmp, &len) == ESP_OK && len == sizeof(tmp)) {
+    if (nvs_get_blob(h, PORTAL_NVS_KEY, &tmp, &len) == ESP_OK &&
+        len > 0 && len <= sizeof(tmp)) {
         s_wlan = tmp;
         ESP_LOGI(TAG, "载入上次门户参数: user_ip=%s ac_ip=%s",
                  s_wlan.wlan_user_ip, s_wlan.wlan_ac_ip);
@@ -217,6 +219,9 @@ typedef struct {
 
 /* 探测模式：body 够了就主动断开，不把整页拉下来（Bing 首页几十 KB） */
 static bool s_abort_when_full = false;
+
+/* 前置声明：trigger_portal_redirect_ex 的 IP 直连兜底要用（定义在文件后部） */
+bool portal_get_public_ip(char *out, size_t cap);
 
 /* 最近一次请求是否因为 DNS 解析失败（getaddrinfo 202）而失败 */
 static volatile bool s_dns_failed = false;
@@ -562,16 +567,26 @@ static void take_portal_params(const char *url, portal_wlan_t *out)
 /* 主动触发门户弹窗：请求一个不在白名单里的地址，
    AC 会回 302 跳到门户登录页；从 Location 里把 AC 参数抓下来。
    实测：只有"没网"的时候门户才会弹，所以必须主动撞一下。 */
-static bool trigger_portal_redirect(portal_wlan_t *out)
+static bool trigger_portal_redirect_ex(portal_wlan_t *out, bool by_ip)
 {
     static const char *urls[] = { PROBE_URL3, PROBE_URL4 };
     static char body[512];
+    char ip_url[256] = { 0 };
 
-    for (int i = 0; i < 2; i++) {
+    /* DNS 挂掉时域名端点必然解析失败。改用已配置的门户基址（通常是 IP，
+       不需要 DNS）直连：先撞 index.wlan 让 AC/门户回带参数的位置。 */
+    if (by_ip) {
+        snprintf(ip_url, sizeof(ip_url), "%s/index.wlan", portal_base_url());
+        ESP_LOGW(TAG, "DNS 不可用，改用门户 IP 直连: %s", ip_url);
+    }
+
+    int count = by_ip ? 1 : 2;
+    for (int i = 0; i < count; i++) {
+        const char *url = by_ip ? ip_url : urls[i];
         char loc[LOCATION_CAP] = { 0 };
         size_t blen = 0;
         s_abort_when_full = true;
-        int st = http_request(urls[i], HTTP_METHOD_GET, NULL, 0,
+        int st = http_request(url, HTTP_METHOD_GET, NULL, 0,
                               true, body, sizeof(body), &blen, loc, sizeof(loc));
         s_abort_when_full = false;
 
@@ -582,16 +597,32 @@ static bool trigger_portal_redirect(portal_wlan_t *out)
             return true;
         }
         if (st >= 200 && st < 300 && blen > 0) {
-            /* generate_204 端点回 200 = 被门户劫持（门户把登录页原样返回），
-               不是"真能上网"。probe_multi_online() 也按 200 判劫持。
-               继续尝试从正文提取门户参数（有些 AC 把参数放在页面里而非 Location）。 */
+            /* 200 + 门户页正文（或 IP 直连到门户首页）= 需要认证。
+               注意 by_ip 直连时这里没有 302，用缓存的 AC 参数 + 实测出口 IP。 */
             ESP_LOGW(TAG, "触发跳转被门户以 HTTP 200 劫持，按门户处理");
             take_portal_params(body, out);
+            if (by_ip) {
+                /* IP 直连场景下 out 可能没拿到 user_ip，让调用方用缓存+实测IP兜底 */
+                portal_load_wlan();
+                if (out && s_wlan.wlan_ac_ip[0] != '\0') {
+                    char pub[32] = { 0 };
+                    if (portal_get_public_ip(pub, sizeof(pub))) {
+                        *out = s_wlan;
+                        strlcpy(out->wlan_user_ip, pub, sizeof(out->wlan_user_ip));
+                    }
+                }
+                return (out && out->wlan_user_ip[0] != '\0');
+            }
             continue;
         }
-        ESP_LOGW(TAG, "触发跳转失败（%s -> %d）", urls[i], st);
+        ESP_LOGW(TAG, "触发跳转失败（%s -> %d）", url, st);
     }
     return false;
+}
+
+static bool trigger_portal_redirect(portal_wlan_t *out)
+{
+    return trigger_portal_redirect_ex(out, false);
 }
 
 /* Bing 通了不代表真的通：再探第二个站点。
@@ -816,7 +847,10 @@ static portal_probe_t probe_portal_by_ip(portal_wlan_t *out)
 {
     portal_wlan_t fresh;
     memset(&fresh, 0, sizeof(fresh));
-    if (!trigger_portal_redirect(&fresh) || fresh.wlan_user_ip[0] == '\0') {
+    /* 关键：DNS 挂了就别再请求域名端点（必然再失败）——用门户 IP 直连。
+       原来这里调 trigger_portal_redirect() 走的是两个域名 URL，
+       "门户 IP 直连"的注释从未真正实现。 */
+    if (!trigger_portal_redirect_ex(&fresh, true) || fresh.wlan_user_ip[0] == '\0') {
         return PORTAL_UNREACHABLE;
     }
     if (out) {

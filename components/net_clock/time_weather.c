@@ -32,6 +32,12 @@ static const char *TAG = "clock";
 #define RESP_MAX 6144                      /* 国内天气 JSON 约 4KB */
 
 static time_weather_t s_tw;
+/* s_tw 十几个字段分批写（当前天气/预报/AQI/时间），天气页每 150ms 取快照。
+   不加锁偶尔读到"新温度+旧天气码"的半成品帧。只锁多字段更新与整块拷贝，
+   绝不把 HTTP 网络等待包进临界区。 */
+static SemaphoreHandle_t s_tw_lock;
+static void tw_lock(void)   { if (s_tw_lock) xSemaphoreTake(s_tw_lock, portMAX_DELAY); }
+static void tw_unlock(void) { if (s_tw_lock) xSemaphoreGive(s_tw_lock); }
 static char s_lat[16] = "39.90";
 static char s_lon[16] = "116.41";
 static char s_city[32] = "北京";
@@ -186,11 +192,13 @@ static bool fetch_weather(void)
         cJSON *code = cJSON_GetObjectItem(cur, "weather_code");
 
         if (cJSON_IsNumber(temp) && cJSON_IsNumber(hum) && cJSON_IsNumber(code)) {
+            tw_lock();
             s_tw.temp_c = (int) (temp->valuedouble + (temp->valuedouble >= 0 ? 0.5 : -0.5));
             s_tw.humidity = hum->valueint;
             s_tw.code = code->valueint;
             s_tw.desc = time_weather_wmo_text(s_tw.code);
             s_tw.weather_valid = true;
+            tw_unlock();
             ok = true;
             ESP_LOGI(TAG, "天气: %s %d°C 湿度 %d%%", s_tw.desc, s_tw.temp_c, s_tw.humidity);
         }
@@ -206,6 +214,7 @@ static bool fetch_weather(void)
         cJSON *set  = cJSON_GetObjectItem(daily, "sunset");
 
         if (cJSON_IsArray(code) && cJSON_IsArray(tmax) && cJSON_IsArray(tmin)) {
+            tw_lock();
             for (int i = 0; i < 3 && i < cJSON_GetArraySize(code); i++) {
                 cJSON *c0 = cJSON_GetArrayItem(code, i);
                 cJSON *c1 = cJSON_GetArrayItem(tmax, i);
@@ -217,9 +226,11 @@ static bool fetch_weather(void)
                 }
             }
             s_tw.daily_valid = true;
+            tw_unlock();
             ok = true;
         }
         /* sunrise/sunset 形如 "2026-10-31T06:42"，只取时分 */
+        tw_lock();
         if (cJSON_IsArray(rise) && cJSON_GetArraySize(rise) > 0) {
             const char *t = cJSON_GetArrayItem(rise, 0)->valuestring;
             if (t != NULL && strlen(t) >= 16) {
@@ -232,6 +243,7 @@ static bool fetch_weather(void)
                 snprintf(s_tw.sunset, sizeof(s_tw.sunset), "%.5s", t + 11);
             }
         }
+        tw_unlock();
         if (s_tw.daily_valid) {
             ESP_LOGI(TAG, "预报: 今 %d/%d 明 %d/%d 后 %d/%d 日出 %s 日落 %s",
                      s_tw.fc[0].tmax, s_tw.fc[0].tmin, s_tw.fc[1].tmax, s_tw.fc[1].tmin,
@@ -293,9 +305,11 @@ static bool fetch_air(void)
         cJSON *aqi = cJSON_GetObjectItem(cur, "us_aqi");
         cJSON *pm = cJSON_GetObjectItem(cur, "pm2_5");
         if (cJSON_IsNumber(aqi)) {
+            tw_lock();
             s_tw.aqi = (int) aqi->valuedouble;
             s_tw.pm25 = cJSON_IsNumber(pm) ? (int) pm->valuedouble : 0;
             s_tw.aqi_valid = true;
+            tw_unlock();
             ok = true;
             ESP_LOGI(TAG, "空气质量: AQI %d PM2.5 %d", s_tw.aqi, s_tw.pm25);
         }
@@ -399,12 +413,16 @@ static void weather_load_nvs(void)
         return;
     }
     time_weather_t tmp;
+    memset(&tmp, 0, sizeof(tmp));   /* 先清零：旧 blob 更短时尾部字段补 0 */
     size_t len = sizeof(tmp);
-    if (nvs_get_blob(h, WX_KEY, &tmp, &len) == ESP_OK && len == sizeof(tmp)) {
+    if (nvs_get_blob(h, WX_KEY, &tmp, &len) == ESP_OK &&
+        len > 0 && len <= sizeof(tmp)) {
+        tw_lock();
         s_tw = tmp;
         /* 指针字段用 code 还原，避免悬空指针 */
         s_tw.desc = tmp.weather_valid ? time_weather_wmo_text(s_tw.code) : NULL;
         s_tw.fetching = false;
+        tw_unlock();
         ESP_LOGI(TAG, "已载入上次天气：%dC %d%% %s", s_tw.temp_c, s_tw.humidity,
                  s_tw.desc ? s_tw.desc : "-");
         /* 恢复"上次更新时间"，这样离线时也能显示数据有多旧 */
@@ -590,8 +608,13 @@ void time_weather_start(const char *lat, const char *lon, const char *city)
 
     setenv("TZ", "CST-8", 1);
     tzset();
+    if (!s_tw_lock) {
+        s_tw_lock = xSemaphoreCreateMutex();
+    }
+    tw_lock();
     s_tw.desc = "未知";
     s_tw.last_update_s = -1;
+    tw_unlock();
 
     xTaskCreate(clock_task, "clock", 6144, NULL, 2, NULL);
     ESP_LOGI(TAG, "对时和天气任务已启动，位置 %s (%s,%s)", s_city, s_lat, s_lon);
@@ -600,7 +623,9 @@ void time_weather_start(const char *lat, const char *lon, const char *city)
 void time_weather_get(time_weather_t *out)
 {
     if (out == NULL) return;
+    tw_lock();
     *out = s_tw;
+    tw_unlock();
 }
 
 bool time_weather_is_exact(void)

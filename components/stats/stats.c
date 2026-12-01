@@ -6,6 +6,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "nvs.h"
+#include "freertos/FreeRTOS.h"
 
 static const char *TAG = "stats";
 
@@ -14,6 +15,9 @@ static const char *TAG = "stats";
 #define NVS_KEY      "days"
 
 static stats_day_t s_days[STATS_DAYS];
+/* s_days/s_pending 被主循环(登录事件)、USB/网页任务(GET)、esp_timer(落盘)
+   三处并发访问。用临界区保护，save() 在临界区内拷快照、锁外写 NVS。 */
+static portMUX_TYPE s_stats_mux = portMUX_INITIALIZER_UNLOCKED;
 static bool s_loaded = false;
 /* 时间还没对时（today_key()==0）时，事件先挂在这里，
    等系统时间有效后第一次调用时补记进去。
@@ -22,15 +26,19 @@ static bool s_loaded = false;
 static uint16_t s_pending[3] = { 0, 0, 0 };
 static esp_timer_handle_t s_flush_tmo = NULL;   /* 改完 5 秒再落盘，避免频繁写 NVS */
 
-/* 今天的日期（YYYYMMDD）。时间没对上也给个 0，那种情况下不记 */
+/* 今天的日期（YYYYMMDD）。时间没对上也给个 0，那种情况下不记。
+   用 gmtime_r(now+8h) 手动算 UTC+8：本函数在 portENTER_CRITICAL 临界区内
+   也会被调用（bump/flush），若用 localtime_r 会触发 tzset→getenv→环境锁
+   初始化，在关中断时 abort（实测开机崩溃）。gmtime_r 不碰环境锁，安全。 */
 static uint32_t today_key(void)
 {
     time_t now = time(NULL);
     if (now < 1600000000) {          /* 2020 年之前说明还没对时 */
         return 0;
     }
+    time_t local_t = now + 8 * 3600;
     struct tm tm_now;
-    localtime_r(&now, &tm_now);
+    gmtime_r(&local_t, &tm_now);
     return (uint32_t) ((tm_now.tm_year + 1900) * 10000
                        + (tm_now.tm_mon + 1) * 100
                        + tm_now.tm_mday);
@@ -97,11 +105,17 @@ static void flush_cb(void *arg)
 
 static void save(void)
 {
+    /* 先在临界区拷快照，再在锁外写 NVS（NVS 内部会阻塞，不能持临界区） */
+    stats_day_t snap[STATS_DAYS];
+    portENTER_CRITICAL(&s_stats_mux);
+    memcpy(snap, s_days, sizeof(snap));
+    portEXIT_CRITICAL(&s_stats_mux);
+
     nvs_handle_t h;
     if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) {
         return;
     }
-    nvs_set_blob(h, NVS_KEY, s_days, sizeof(s_days));
+    nvs_set_blob(h, NVS_KEY, snap, sizeof(snap));
     nvs_commit(h);
     nvs_close(h);
 }
@@ -157,12 +171,14 @@ static void bump(int which)
     if (!s_loaded) {
         return;
     }
+    portENTER_CRITICAL(&s_stats_mux);
     stats_day_t *d = slot_for_today();
     if (d == NULL) {
         /* 时间无效：先挂起，等对时后补记 */
         if (s_pending[which] < 0xFFFE) {
             s_pending[which]++;
         }
+        portEXIT_CRITICAL(&s_stats_mux);
         return;
     }
     flush_pending_into(d);
@@ -170,6 +186,7 @@ static void bump(int which)
     if (*p < 0xFFFF) {
         (*p)++;
     }
+    portEXIT_CRITICAL(&s_stats_mux);
     schedule_save();
 }
 
@@ -179,8 +196,12 @@ void stats_note_drop(void) { bump(2); }
 
 void stats_today(uint16_t *ok, uint16_t *fail, uint16_t *drop)
 {
-    flush_pending_if_any();        /* 读之前先把挂起的落账 */
+    /* today_key() 内部 localtime_r 会触发 tzset/getenv（拿 newlib 环境锁），
+       绝不能在临界区（关中断）里调——否则锁初始化失败直接 abort。
+       先算出 today，再进临界区做纯数组访问。 */
     uint32_t today = today_key();
+    portENTER_CRITICAL(&s_stats_mux);
+    flush_pending_if_any();        /* 读之前先把挂起的落账 */
     stats_day_t *d = NULL;
     for (int i = 0; i < STATS_DAYS; i++) {
         if (today != 0 && s_days[i].day == today) {
@@ -188,13 +209,16 @@ void stats_today(uint16_t *ok, uint16_t *fail, uint16_t *drop)
             break;
         }
     }
-    if (ok)   *ok = d ? d->ok : 0;
-    if (fail) *fail = d ? d->fail : 0;
-    if (drop) *drop = d ? d->drop : 0;
+    uint16_t o = d ? d->ok : 0, f = d ? d->fail : 0, dr = d ? d->drop : 0;
+    portEXIT_CRITICAL(&s_stats_mux);
+    if (ok)   *ok = o;
+    if (fail) *fail = f;
+    if (drop) *drop = dr;
 }
 
 void stats_week(uint32_t *ok, uint32_t *fail, uint32_t *drop)
 {
+    portENTER_CRITICAL(&s_stats_mux);
     flush_pending_if_any();        /* 周合计也别漏掉挂起的那一次 */
     uint32_t o = 0, f = 0, dr = 0;
     for (int i = 0; i < STATS_DAYS; i++) {
@@ -202,6 +226,7 @@ void stats_week(uint32_t *ok, uint32_t *fail, uint32_t *drop)
         f += s_days[i].fail;
         dr += s_days[i].drop;
     }
+    portEXIT_CRITICAL(&s_stats_mux);
     if (ok)   *ok = o;
     if (fail) *fail = f;
     if (drop) *drop = dr;
@@ -216,27 +241,32 @@ int stats_history(stats_day_t *out, int max)
     if (out == NULL || max <= 0) {
         return 0;
     }
+    portENTER_CRITICAL(&s_stats_mux);
     int n = 0;
     /* 简单插入排序：7 条数据，不值得上 qsort。
-       max 可能小于 STATS_DAYS（网页只显示几天）：n 已满时若新记录更旧直接跳过，
-       否则会写到 out[max] 越界。 */
+       out[] 按 day 升序：out[0] 最旧、out[n-1] 最新。
+       max 可能小于 STATS_DAYS（网页只显示几天）：满时应淘汰最旧(out[0])，
+       保留最近 max 天。原来误用 out[max-1]（最新）判断，会挤掉最新留最旧。 */
     for (int i = 0; i < STATS_DAYS; i++) {
         if (s_days[i].day == 0) {
             continue;
         }
-        if (n == max && out[max - 1].day >= s_days[i].day) {
+        if (n == max && out[0].day >= s_days[i].day) {
             continue;              /* 已满且新记录不比最旧的更新：丢弃 */
         }
-        int lim = (n < max) ? n : max - 1;   /* 已满时最多移动 max-1 个，丢弃最旧 */
-        int j = lim - 1;
+        if (n == max) {
+            /* 淘汰最旧：整体左移一格，腾出 out[max-1] 放新记录 */
+            memmove(out, out + 1, (size_t) (max - 1) * sizeof(*out));
+            n = max - 1;
+        }
+        int j = n - 1;
         while (j >= 0 && out[j].day > s_days[i].day) {
             out[j + 1] = out[j];
             j--;
         }
         out[j + 1] = s_days[i];
-        if (n < max) {
-            n++;
-        }
+        n++;
     }
+    portEXIT_CRITICAL(&s_stats_mux);
     return n;
 }

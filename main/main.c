@@ -1848,10 +1848,19 @@ static void render_weather(void)
     else if (rainy)                   { top = 0x2945; mid = 0x3A6E; bot = 0x18C3; }  /* 雨：暗蓝 */
     else                              { top = 0x4228; mid = 0x52AA; bot = 0x3186; }  /* 阴/雾：灰 */
 
+    /* 渐变颜色只由 code 决定，但动画（云/雨雪）每帧要覆盖整屏来擦旧位置，
+       所以填充仍要做；这里只缓存 240 行的颜色值，避免每帧 240 次 wx_lerp。 */
+    static uint16_t s_sky_rows[240];
+    static uint16_t s_sky_top = 0xFFFF, s_sky_mid = 0xFFFF, s_sky_bot = 0xFFFF;
+    if (s_sky_top != top || s_sky_mid != mid || s_sky_bot != bot) {
+        for (int y = 0; y < 240; y++) {
+            int p = y * 510 / 239;
+            s_sky_rows[y] = (p <= 255) ? wx_lerp(top, mid, p) : wx_lerp(mid, bot, p - 255);
+        }
+        s_sky_top = top; s_sky_mid = mid; s_sky_bot = bot;
+    }
     for (int y = 0; y < 240; y++) {
-        int p = y * 510 / 239;
-        uint16_t c = (p <= 255) ? wx_lerp(top, mid, p) : wx_lerp(mid, bot, p - 255);
-        bsp_display_fill_rect(0, y, 240, 1, c);
+        bsp_display_fill_rect(0, y, 240, 1, s_sky_rows[y]);
     }
 
     /* 天空动画：云横向飘、雨/雪下落（画在文字之前，文字后画会盖在上面） */
@@ -4563,8 +4572,11 @@ static void mark_login_done(void)
     if (now < 1600000000L) {
         return;
     }
+    /* UTC+8 手动算本地日期：这两处在开机早期（TZ 还没设）就会调用，
+       localtime_r 拿到 UTC 日期会把本地 00:00-08:00 算成昨天。 */
+    time_t local_t = now + 8 * 3600;
     struct tm tm_now;
-    localtime_r(&now, &tm_now);
+    gmtime_r(&local_t, &tm_now);
     int day = (tm_now.tm_year + 1900) * 10000 + (tm_now.tm_mon + 1) * 100 + tm_now.tm_mday;
     if (s_last_login_day == day) {
         return;
@@ -4691,8 +4703,11 @@ static void daily_login_check(void)
     if (now < 1600000000L) {        /* 时间还没同步，别乱登 */
         return;
     }
+    /* UTC+8 手动算本地日期：这两处在开机早期（TZ 还没设）就会调用，
+       localtime_r 拿到 UTC 日期会把本地 00:00-08:00 算成昨天。 */
+    time_t local_t = now + 8 * 3600;
     struct tm tm_now;
-    localtime_r(&now, &tm_now);
+    gmtime_r(&local_t, &tm_now);
     int day = (tm_now.tm_year + 1900) * 10000 + (tm_now.tm_mon + 1) * 100 + tm_now.tm_mday;
     if (s_last_login_day == day) {
         return;                     /* 今天已经登过 */
@@ -4793,6 +4808,9 @@ void app_main(void)
     }
     ESP_ERROR_CHECK(err);
 
+    /* 注意：不能在这里调 setenv("TZ")——newlib 的环境锁此时还没初始化，
+       setenv 会触发 abort()（实测开机崩溃重启）。时区在 time_weather_start()
+       里设置（任务上下文、系统启动完成后），那里是安全的。 */
     bg_init();      /* 自定义背景图存在 storage 分区 */
 
     /* 配置：NVS 里有就用 NVS 的（网页改过），没有就用编译期默认值 */
@@ -5435,6 +5453,7 @@ void app_main(void)
             /* 只在"离线→在线"时记一次，且最少隔 60 秒：网络抖动不会刷爆计数 */
             if (!s_was_online) {
                 s_was_online = true;
+                s_online_since_ms = esp_timer_get_time() / 1000;  /* 本次上线时刻（离线时清零） */
                 int64_t now_ms = esp_timer_get_time() / 1000;
                 if (now_ms - s_last_ok_ms > 60000) {
                     s_last_ok_ms = now_ms;
@@ -5450,8 +5469,10 @@ void app_main(void)
             esl_ble_set_net_ready(true);      /* 允许推价签 */
             esl_ble_note_authed();        /* 墨水屏状态取最近 10 分钟的记录 */
             /* 只在"刚连上"时预渲染一次：以前每个探测周期都渲染一遍，
-               每 15 秒刷一次，白白占 CPU、还可能反复刷新墨水屏。 */
-            if (!s_was_online) {
+               每 15 秒刷一次，白白占 CPU、还可能反复刷新墨水屏。
+               注意用本轮开始时的 was_online（5199），不能用 s_was_online——
+               它在上面 5437 已被置 true，判 !s_was_online 永远为假。 */
+            if (!was_online) {
                 esp_err_t perr = esl_ble_prepare(true);
                 if (perr != ESP_OK) {
                     ESP_LOGW(TAG, "预渲染失败(%s)，推送时再现场画", esp_err_to_name(perr));
@@ -5542,6 +5563,7 @@ void app_main(void)
         } else {
             fail_streak++;
             s_was_online = false;
+            s_online_since_ms = 0;    /* 掉线了：下次上线重新计时 30 秒推屏门禁 */
             stats_note_fail();
             /* 失败退避：15 → 30 → 60 → 120 秒封顶 */
             uint32_t wait_s = 15u << (fail_streak > 3 ? 3 : (fail_streak - 1));

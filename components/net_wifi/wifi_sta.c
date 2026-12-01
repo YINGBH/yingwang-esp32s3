@@ -16,7 +16,7 @@
 static const char *TAG = "wifi";
 static void apply_dns_only(void);   /* 前置声明 */
 static uint8_t s_mac[6];
-static bool s_rate_1m = true;     /* 管理帧锁 1Mbps */
+static bool s_rate_1m = false;    /* 管理帧锁 1Mbps（默认关：实测全局锁会拖垮 HTTPS 数据拉取） */
 static bool s_mac_set = false;
 
 #define BIT_CONNECTED  BIT0
@@ -185,28 +185,15 @@ static void event_handler(void *arg, esp_event_base_t base,
                           int32_t id, void *data)
 {
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
+        /* 一次性配置（MAC/1Mbps/三件套）已移到 wifi_sta_start() 里
+           esp_wifi_start() 之前——这里原来有个 else 分支放它们，
+           但 s_recon_tmo 恒非空导致 else 从不执行（死代码）。 */
         /* 一律走退避定时器，避免和正在进行的连接撞车 */
         if (s_recon_tmo) {
             esp_timer_stop(s_recon_tmo);
             esp_timer_start_once(s_recon_tmo, 1000);
         } else {
-            /* 管理帧先用 1Mbps：拥挤信道上认证/关联更容易成功 */
-            if (s_rate_1m) {
-                esp_err_t re = esp_wifi_config_80211_tx_rate(WIFI_IF_STA, WIFI_PHY_RATE_1M_L);
-                ESP_LOGW(TAG, "锁定 1Mbps 发送: %s", esp_err_to_name(re));
-            }
-            /* 必须在 connect 之前改 MAC，否则会返回 ESP_ERR_WIFI_STATE */
-            if (s_mac_set) {
-                esp_err_t me = esp_wifi_set_mac(WIFI_IF_STA, s_mac);
-                ESP_LOGW(TAG, "应用伪装 MAC: %s", esp_err_to_name(me));
-            }
-            /* 让 WiFi 尽量保持连接的三件套 */
-            esp_wifi_set_ps(WIFI_PS_NONE);                 /* 关省电：不错过 AP 的包 */
-            esp_wifi_set_protocol(WIFI_IF_STA,
-                                  WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
-            esp_wifi_set_inactive_time(WIFI_IF_STA, 60);   /* 不活跃 60 秒才断（默认 10） */
-            ESP_LOGI(TAG, "已关闭省电、只启用 11bgn、不活跃超时 60 秒");
-
+            /* 兜底：定时器万一创建失败，这里直接连 */
             start_connect();
             esp_wifi_connect();
         }
@@ -313,6 +300,27 @@ esp_err_t wifi_sta_start(const char *ssid, const char *password)
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &cfg));
+
+    /* 一次性 WiFi 配置必须放在 esp_wifi_start() 之前：
+       原来放在 STA_START 事件的 else 分支里，但 ensure_recon_timer() 在
+       esp_wifi_start() 前已建好定时器（s_recon_tmo 恒非空），事件里永远走
+       if 分支、else 成死代码——MAC 伪装/1Mbps/三件套从来没生效过。 */
+    if (s_rate_1m) {
+        esp_err_t re = esp_wifi_config_80211_tx_rate(WIFI_IF_STA, WIFI_PHY_RATE_1M_L);
+        ESP_LOGW(TAG, "锁定 1Mbps 发送: %s", esp_err_to_name(re));
+    }
+    /* 必须在 connect 之前改 MAC，否则会返回 ESP_ERR_WIFI_STATE */
+    if (s_mac_set) {
+        esp_err_t me = esp_wifi_set_mac(WIFI_IF_STA, s_mac);
+        ESP_LOGW(TAG, "应用伪装 MAC: %s", esp_err_to_name(me));
+    }
+    /* 让 WiFi 尽量保持连接的三件套 */
+    esp_wifi_set_ps(WIFI_PS_NONE);
+    esp_wifi_set_protocol(WIFI_IF_STA,
+                          WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
+    esp_wifi_set_inactive_time(WIFI_IF_STA, 60);
+    ESP_LOGI(TAG, "已关闭省电、只启用 11bgn、不活跃超时 60 秒");
+
     ensure_recon_timer();      /* 必须先建好，否则断开时没有退避 */
     ESP_ERROR_CHECK(esp_wifi_start());
 
@@ -352,6 +360,12 @@ const char *wifi_sta_ip(void)
     esp_netif_ip_info_t info;
     if (esp_netif_get_ip_info(netif, &info) != ESP_OK) {
         return s_ip;
+    }
+    /* DHCP 还没完成时 netif 存在但 addr==0，若照常写 "0.0.0.0"，
+       首字符非空会被主循环的 wifi_sta_ip()[0] != '\0' 误判成"已拿到 IP"，
+       强制认证就会拿假 IP 去登录。这里显式返回空串。 */
+    if (info.ip.addr == 0) {
+        return s_ip;   /* s_ip[0] 已是 0 */
     }
     snprintf(s_ip, sizeof(s_ip), IPSTR, IP2STR(&info.ip));
     return s_ip;
