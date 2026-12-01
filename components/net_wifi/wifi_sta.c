@@ -105,6 +105,15 @@ static void dns_apply_rot(void)
     }
     esp_netif_set_dns_info(s_netif, ESP_NETIF_DNS_MAIN, &d);
 
+    /* 打印实际设进去的 DNS IP——"路由器"标签看不到真实值，
+       DHCP下发的 s_dhcp_dns 可能失效，必须看 IP 才能诊断 getaddrinfo=202 */
+    {
+        char dbg[20] = { 0 };
+        esp_ip4addr_ntoa(&d.ip.u_addr.ip4, dbg, sizeof(dbg));
+        ESP_LOGI(TAG, "实际主 DNS = %s (rot=%d, dhcp=%s)", dbg, s_dns_rot,
+                 s_dhcp_dns[0] ? s_dhcp_dns : "(空)");
+    }
+
     /* 备用 1、备用 2：主 DNS 之后的两个候选 */
     for (int k = 1; k <= 2; k++) {
         int idx = (s_dns_rot + k) % DNS_CAND_N;
@@ -280,7 +289,10 @@ static void event_handler(void *arg, esp_event_base_t base,
            apply_dns_only 里连着 3 次 —— 实测把 sys_evt 的栈压到只剩 328 字节，
            离溢出只差一次稍深一点的调用。改成置标志，由主任务去补。 */
         s_dns_dirty = true;
-        s_dns_lock_escape = 0;      /* 新连接：DNS 锁定逃生计数重新开始 */
+        /* 注意：这里**不能**清 s_dns_lock_escape。GOT_IP 只代表关联成功，
+           DNS 可能仍不可用；清掉逃生计数会形成"锁网关→重连→清零"的死循环，
+           永远试不到第 4 次的公共 DNS。改为 DNS 真正解析成功时由
+           wifi_sta_dns_note_ok() 清零。 */
         s_retry = 0;
         s_fail_streak = 0;
         s_connecting = false;
@@ -699,15 +711,19 @@ void wifi_sta_hard_restart(void)
     ESP_LOGW(TAG, "硬重启完成，重连发起: %s", esp_err_to_name(e));
 }
 
-void wifi_sta_force_reconnect(void)
+void wifi_sta_force_reconnect_ex(bool urgent)
 {
     /* 全局最小间隔 30 秒：手动重连本身是"立刻试"，但主循环多个看门狗
        （离线 5 分钟 / 3 分钟无探测 / UNREACHABLE）可能在同一轮都触发，
        连着发几次 connect 会把 AP 敲进限流（reason=2/203 越敲越多）。
-       这里统一节流，真正的"我要立刻重连"最多等 30 秒。 */
+       这里统一节流，真正的"我要立刻重连"最多等 30 秒。
+
+       urgent=true 不节流：用于 DNS 自救/AUTH 强制认证这类"错过这次就
+       白等 5 分钟"的场合。否则被静默吞掉后调用方已记下节流时间戳，
+       反而更糟（见 main.c DNS 自救分支）。 */
     static int64_t s_last_force_ms = 0;
     int64_t now = esp_timer_get_time() / 1000;
-    if (s_last_force_ms != 0 && now - s_last_force_ms < 30000) {
+    if (!urgent && s_last_force_ms != 0 && now - s_last_force_ms < 30000) {
         ESP_LOGW(TAG, "强制重连 30 秒内刚做过，忽略本次（防 AP 限流）");
         return;
     }
@@ -724,6 +740,19 @@ void wifi_sta_force_reconnect(void)
     start_connect();
     esp_err_t e = esp_wifi_connect();
     ESP_LOGW(TAG, "强制重连发起: %s", esp_err_to_name(e));
+}
+
+void wifi_sta_force_reconnect(void)
+{
+    wifi_sta_force_reconnect_ex(false);
+}
+
+/* DNS 真正解析成功时清零逃生计数（主循环探测成功时调用）。
+   绝不能在 GOT_IP 里清：GOT_IP 只代表关联上 AP，DNS 可能仍是坏的；
+   一清零逃生阀就永远走不到"第 4 次 / 试公共 DNS"那一步，死循环锁网关。 */
+void wifi_sta_dns_note_ok(void)
+{
+    s_dns_lock_escape = 0;
 }
 
 void wifi_sta_set_rate_1m(bool on)

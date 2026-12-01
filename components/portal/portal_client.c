@@ -1051,8 +1051,11 @@ portal_probe_t portal_probe(portal_wlan_t *out)
         if (out->ssid[0] == '\0') {
             strlcpy(out->ssid, site_ssid(), sizeof(out->ssid));
         }
-        /* 门户没重定向时抓不到参数：user_ip 用当前 IP 顶上 */
-        if (s_my_ip[0] != '\0') {
+        /* 门户没重定向时抓不到参数：只有在缓存里**没有** wlanUserIp 时才用
+           本机 IP 兜底。本机 IP 是内网地址（192.168.x.x），门户校验的是出口
+           公网 IP，拿它无条件覆盖已缓存的公网 IP 会被判"用户名或密码错误"，
+           还会白白消耗一次验证码。 */
+        if (out->wlan_user_ip[0] == '\0' && s_my_ip[0] != '\0') {
             strlcpy(out->wlan_user_ip, s_my_ip, sizeof(out->wlan_user_ip));
         }
         if (out->wlan_user_ip[0] != '\0') {

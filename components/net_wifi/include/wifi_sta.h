@@ -22,6 +22,8 @@ void wifi_sta_set_rate_1m(bool on);
 
 /** 强制断开再连（手动重新认证） */
 void wifi_sta_force_reconnect(void);
+/** 同上，但 urgent=true 时跳过 30 秒节流（DNS 自救 / 强制认证用） */
+void wifi_sta_force_reconnect_ex(bool urgent);
 /** 硬重启：disconnect → stop → start → connect */
 void wifi_sta_hard_restart(void);
 /** 夜间休眠：true=打开 WiFi，false=关掉 */
@@ -47,6 +49,8 @@ void wifi_sta_dns_rotate(void);
 const char *wifi_sta_dns_name(void);
 /** 直接指定候选序号（0=路由器） */
 void wifi_sta_dns_set(int idx);
+/** DNS 解析真正成功时调用：清零"锁网关"的逃生计数 */
+void wifi_sta_dns_note_ok(void);
 
 /** 是否已拿到 IP。 */
 /**

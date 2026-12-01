@@ -4579,11 +4579,17 @@ static void night_wifi_task(void *arg)
 /* 校园网规则：登录一次，WiFi 下所有设备都能上网。
    板子负责每天完成这一次登录。
    每天 6:00 之后检查一次，当天没登录过就主动认证。 */
+/* 冷启动（RTC 无电池）时 time(NULL) 还是 1970，mark_login_done 算不出日期
+   只能空转。若不记下来，SNTP 一对时 daily_login_check 立刻以为"今天没登过"，
+   几十秒内再认证一遍——正是"开机二次弹码/顶号"的根因。先挂起，对时后补写。 */
+static bool s_login_done_pending = false;
+
 /* 只有登录成功（或确认已在线）才标记"今天已完成" */
 static void mark_login_done(void)
 {
     time_t now = time(NULL);
     if (now < 1600000000L) {
+        s_login_done_pending = true;    /* 还没对时：记下来，对时后补写 */
         return;
     }
     /* UTC+8 手动算本地日期：这两处在开机早期（TZ 还没设）就会调用，
@@ -4715,6 +4721,12 @@ static void daily_login_check(void)
 {
     time_t now = time(NULL);
     if (now < 1600000000L) {        /* 时间还没同步，别乱登 */
+        return;
+    }
+    /* 对时前已成功认证但没能记日期：先补记"今天已完成"，绝不能再认证一次 */
+    if (s_login_done_pending) {
+        s_login_done_pending = false;
+        mark_login_done();
         return;
     }
     /* UTC+8 手动算本地日期：这两处在开机早期（TZ 还没设）就会调用，
@@ -5269,7 +5281,9 @@ void app_main(void)
                     s_last_dns_reconnect_ms = nowd;
                     s_dns_auth_pending = true;
                     ESP_LOGW(TAG, "DNS 连续失败，重连 WiFi 刷新 DNS，恢复后自动补登");
-                    wifi_sta_force_reconnect();
+                    /* urgent：不能被 30 秒节流静默吞掉——上面已先记了
+                       5 分钟时间戳，吞掉就等于这 5 分钟彻底放弃自救。 */
+                    wifi_sta_force_reconnect_ex(true);
                 }
             }
         }
@@ -5323,7 +5337,9 @@ void app_main(void)
                 waited++;
                 if (waited == 3 || waited == 10) {
                     ESP_LOGW(TAG, "强制认证：WiFi 还没连上（%d秒），主动催重连", waited);
-                    wifi_sta_force_reconnect();
+                    /* urgent：第 10 秒那次若走节流必被第 3 秒的挡掉，
+                       两次都白等。强制认证是用户明确要求，跳过防抖。 */
+                    wifi_sta_force_reconnect_ex(true);
                 }
             }
             if (wifi_sta_ip()[0] == '\0') {
@@ -5367,6 +5383,10 @@ void app_main(void)
             s_last_ok_probe_ms = esp_timer_get_time() / 1000;
             s_last_net_ok_ms = s_last_ok_probe_ms;
             s_stuck_cnt = 0;
+            /* 探测到在线 = DNS 确实可用：清零"锁网关"逃生计数。
+               不能放在 GOT_IP 里清（关联成功不代表 DNS 可用，那样逃生阀
+               永远失效，网关 DNS 挂了就再也回不来）。 */
+            wifi_sta_dns_note_ok();
             if (s_dns_fail_n != 0) {
                 ESP_LOGI(TAG, "网络恢复，DNS 退避档位清零（之前连续失败 %d 次）", s_dns_fail_n);
                 s_dns_fail_n = 0;
@@ -5585,8 +5605,11 @@ void app_main(void)
         set_state(ST_LOGIN, w.wlan_ac_ip);
         do_login_round(&w);
 
-        /* 连上之后盯 30 秒：门户一冒头就再登一次，通了立刻收工 */
+        /* 连上之后盯 30 秒：门户一冒头就再登一次，通了立刻收工。
+           登录次数硬上限 2 次：原来 10 次探测每次都登录，单轮最多
+           10×4=40 次密码 POST，弱信号/私网 IP 场景就是"海量错误提交"的来源。 */
         bool ok = false;
+        int login_tries = 0;
         for (int i = 0; i < 10; i++) {
             portal_wlan_t tmp;
             memset(&tmp, 0, sizeof(tmp));
@@ -5595,9 +5618,12 @@ void app_main(void)
                 ok = true;
                 break;
             }
-            if (pr2 == PORTAL_NEED_LOGIN) {
-                ESP_LOGI(TAG, "又冒出门户，再登一次（第 %d 次）", i + 1);
-                do_login_round_ex(&tmp, false);   /* 不参与退避记账，整轮算一次 */
+            if (pr2 == PORTAL_NEED_LOGIN && login_tries < 2) {
+                login_tries++;
+                ESP_LOGI(TAG, "又冒出门户，再登一次（探测第 %d 次，登录第 %d 次）", i + 1, login_tries);
+                if (do_login_round_ex(&tmp, false)) {   /* 不参与退避记账，整轮算一次 */
+                    mark_login_done();   /* 登录成功即记"今天已登"，否则 daily_login 会重复认证 */
+                }
             }
             vTaskDelay(pdMS_TO_TICKS(3000));
         }
