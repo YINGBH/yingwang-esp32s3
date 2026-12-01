@@ -148,8 +148,6 @@ static bool fetch_weather(void)
              "&forecast_days=3"
              "&timezone=Asia%%2FShanghai", s_lat, s_lon);
 
-    ESP_LOGI(TAG, "天气URL: %.160s", url);
-
     esp_http_client_config_t cfg = {
         .url = url,
         .event_handler = http_event,
@@ -186,7 +184,7 @@ static bool fetch_weather(void)
     }
     cJSON *root = cJSON_Parse(resp);
     if (root == NULL) {
-        ESP_LOGW(TAG, "天气 JSON 解析失败 (%u 字节): %.180s", (unsigned) strlen(resp), resp);
+        ESP_LOGW(TAG, "天气 JSON 解析失败 (%u 字节)", (unsigned) strlen(resp));
         return false;
     }
 

@@ -17,7 +17,7 @@
 static const char *TAG = "wifi";
 static void apply_dns_only(void);   /* 前置声明 */
 static uint8_t s_mac[6];
-static bool s_rate_1m = true;     /* 管理帧锁 1Mbps */
+static bool s_rate_1m = false;     /* 管理帧锁 1Mbps */
 static bool s_mac_set = false;
 
 #define BIT_CONNECTED  BIT0
@@ -169,9 +169,8 @@ static void apply_dns_only(void)
 static volatile uint32_t s_conn_cnt = 0;
 static esp_err_t dbg_connect(const char *src)
 {
+    (void) src;
     s_conn_cnt++;
-    ESP_LOGW(TAG, "CONNECT <- %s (#%u, connected=%d, connecting=%d, retry=%d)",
-             src, (unsigned) s_conn_cnt, (int) s_connected, (int) s_connecting, s_retry);
     return esp_wifi_connect();
 }
 
@@ -294,7 +293,6 @@ static void event_handler(void *arg, esp_event_base_t base,
             if (esp_netif_get_dns_info(s_netif, ESP_NETIF_DNS_MAIN, &di) == ESP_OK &&
                 di.ip.u_addr.ip4.addr != 0) {
                 esp_ip4addr_ntoa(&di.ip.u_addr.ip4, s_dhcp_dns, sizeof(s_dhcp_dns));
-                ESP_LOGI(TAG, "DHCP/路由器下发 DNS = %s", s_dhcp_dns);
             }
         }
         /* 重连后要把 DNS 再设一遍（只设 DNS，不动 IP：
