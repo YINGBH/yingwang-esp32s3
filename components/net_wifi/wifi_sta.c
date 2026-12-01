@@ -301,10 +301,11 @@ esp_err_t wifi_sta_start(const char *ssid, const char *password)
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &cfg));
 
-    /* 一次性 WiFi 配置必须放在 esp_wifi_start() 之前：
-       原来放在 STA_START 事件的 else 分支里，但 ensure_recon_timer() 在
-       esp_wifi_start() 前已建好定时器（s_recon_tmo 恒非空），事件里永远走
-       if 分支、else 成死代码——MAC 伪装/1Mbps/三件套从来没生效过。 */
+    /* 一次性 WiFi 配置放在 esp_wifi_start() 之前。
+       注意：这里只保留"关省电"(PS_NONE)。11bgn 协议锁 + inactive 60 秒
+       经实测在这个华为 AP 上反而更容易触发 reason=2/4（上游 v2.27.23
+       也是因此删掉它们），所以回退到老版本行为——不强制这两项。
+       MAC 伪装和 1Mbps 保留（1Mbps 默认关，显式开启才生效）。 */
     if (s_rate_1m) {
         esp_err_t re = esp_wifi_config_80211_tx_rate(WIFI_IF_STA, WIFI_PHY_RATE_1M_L);
         ESP_LOGW(TAG, "锁定 1Mbps 发送: %s", esp_err_to_name(re));
@@ -314,12 +315,9 @@ esp_err_t wifi_sta_start(const char *ssid, const char *password)
         esp_err_t me = esp_wifi_set_mac(WIFI_IF_STA, s_mac);
         ESP_LOGW(TAG, "应用伪装 MAC: %s", esp_err_to_name(me));
     }
-    /* 让 WiFi 尽量保持连接的三件套 */
+    /* 只关省电：不错过 AP 的包，且不强制协议/inactive（避免 reason=2/4） */
     esp_wifi_set_ps(WIFI_PS_NONE);
-    esp_wifi_set_protocol(WIFI_IF_STA,
-                          WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
-    esp_wifi_set_inactive_time(WIFI_IF_STA, 60);
-    ESP_LOGI(TAG, "已关闭省电、只启用 11bgn、不活跃超时 60 秒");
+    ESP_LOGI(TAG, "已关闭省电（不强制 11bgn/inactive，避免 AP 关联被踢）");
 
     ensure_recon_timer();      /* 必须先建好，否则断开时没有退避 */
     ESP_ERROR_CHECK(esp_wifi_start());
