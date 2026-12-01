@@ -348,12 +348,6 @@ esp_err_t wifi_sta_start(const char *ssid, const char *password)
     cfg.sta.threshold.authmode = password && password[0]
                                      ? WIFI_AUTH_WPA2_PSK
                                      : WIFI_AUTH_OPEN;
-    /* 声明支持 PMF（802.11w 管理帧保护）但不强制：
-       不少 AP（含华为）开了 PMF，设备不声明 capable 时管理帧会被丢弃/被
-       deauth（reason=6/2），表现就是"连上了又掉"。required=false 保持兼容
-       那些没开 PMF 的 AP。 */
-    cfg.sta.pmf_cfg.capable = true;
-    cfg.sta.pmf_cfg.required = false;
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &cfg));
@@ -379,21 +373,10 @@ esp_err_t wifi_sta_start(const char *ssid, const char *password)
     ensure_recon_timer();      /* 必须先建好，否则断开时没有退避 */
     ESP_ERROR_CHECK(esp_wifi_start());
 
-    /* 为了"尽量不掉线"的两项物理层加固（必须在 start 之后设才生效）：
-       1) 强制 20MHz 带宽：40MHz 在干扰多/弱信号时会频繁速率回退、丢包，
-          最终被 AP 判定失联；HT20 更稳。
-       2) 发射功率拉满（单位 0.25dBm，84 = 21dBm）：弱信号下少丢包。 */
-    {
-        esp_err_t bwe = esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);
-        if (bwe != ESP_OK) {
-            ESP_LOGW(TAG, "设置 HT20 带宽失败: %s", esp_err_to_name(bwe));
-        }
-        esp_err_t pwe = esp_wifi_set_max_tx_power(84);
-        if (pwe != ESP_OK) {
-            ESP_LOGW(TAG, "设置发射功率失败: %s", esp_err_to_name(pwe));
-        }
-        ESP_LOGI(TAG, "已设 HT20 带宽 + 最大发射功率（抗干扰/防弱信号掉线）");
-    }
+    /* 不再手工设带宽/发射功率：
+       实测 ESP32 默认配置最稳。之前加的 set_bandwidth(HT20) 放在
+       esp_wifi_start() 之后立即调用，正好和启动时的关联握手撞车，
+       反而导致连不上（reason=2/4 反复）。带宽/功率全部交回驱动默认。 */
 
     ESP_LOGI(TAG, "开始连接 %s", ssid);
     return ESP_OK;
