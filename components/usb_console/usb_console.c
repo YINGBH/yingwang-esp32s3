@@ -1337,7 +1337,9 @@ static void cli_task(void *arg)
             printf("@{\"ok\":true,\"ota\":\"start\",\"size\":%u}\n", (unsigned) total);
             fflush(stdout);
 
-            static uint8_t obuf[4096];
+            /* OTA 分块接收缓冲：esp_ota_write 会把数据拷进自己的内部缓冲，
+               这里放 PSRAM 不影响写入（省 4K 内部 RAM）。 */
+            EXT_RAM_BSS_ATTR static uint8_t obuf[4096];
             size_t off = 0;
             esp_err_t werr = ESP_OK;
             int last_pct = -10;

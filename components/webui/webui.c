@@ -247,8 +247,10 @@ static int recv_body_full(httpd_req_t *req, char *buf, size_t cap)
 /* /api/set：JSON {"ssid":"..","wifi_pass":"..","ddl1":"期末 01-15","tt1":"..."} */
 static esp_err_t set_post(httpd_req_t *req)
 {
-    /* 7 天课表一次提交会超过 1KB，留够余量（httpd 的 body 缓冲是 static，不占栈） */
-    static char body[3072];
+    /* 7 天课表一次提交会超过 1KB，留够余量（httpd 的 body 缓冲是 static，不占栈）。
+       放 PSRAM：这几个缓冲只在 httpd 任务里读写，不涉及 DMA，
+       留在内部 RAM 白占 11K —— 内部最大连续块才是推送/TLS 的瓶颈。 */
+    EXT_RAM_BSS_ATTR static char body[3072];
     int ret = recv_body_full(req, body, sizeof(body));
     if (ret == -3) {
         httpd_resp_send_408(req);
@@ -515,7 +517,7 @@ static esp_err_t cmd_post(httpd_req_t *req)
 /* /api/log：拉 RAM 日志末尾 */
 static esp_err_t log_get(httpd_req_t *req)
 {
-    static char lbuf[4096];
+    EXT_RAM_BSS_ATTR static char lbuf[4096];
     size_t n = flog_tail(lbuf, sizeof(lbuf) - 1, 60);
     httpd_resp_set_type(req, "text/plain; charset=utf-8");
     return httpd_resp_send(req, lbuf, n);
@@ -539,7 +541,7 @@ static esp_err_t ota_post(httpd_req_t *req)
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "ota begin");
         return ESP_FAIL;
     }
-    static char buf[4096];
+    EXT_RAM_BSS_ATTR static char buf[4096];
     int got = 0;
     while (got < total) {
         int n = httpd_req_recv(req, buf, sizeof(buf));
