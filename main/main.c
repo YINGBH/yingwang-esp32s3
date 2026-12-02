@@ -5300,7 +5300,10 @@ void app_main(void)
     /* 板载网页不随开机启动：在「网页」页长按 BOOT 才开启，避免常驻占用资源/射频 */
 
     /* 墨水屏页面预渲染（独立任务，每 5 分钟一次） */
-    xTaskCreate(esl_pre_task, "eslpre", 3072, NULL, 1, NULL);
+    /* 5120 不是拍脑袋：实测 eslpre 在 3072 时高水位只剩 **16 字节**，一次更深的分支就会溢出。
+           它要跑 BLE 起栈 + 整屏预渲染（snprintf/字体/PNG 路径都吃栈），原版 4096 也只剩 0.7K 余量。
+           取 5120 = 实测用量 3.4K + 1.7K 余量，多花 2K 内部 RAM。 */
+    xTaskCreate(esl_pre_task, "eslpre", 5120, NULL, 1, NULL);
 
 #if ENABLE_PERIODIC_ESL_PUSH
     /* 定时推价签（已默认关闭，见 ENABLE_PERIODIC_ESL_PUSH 说明） */
