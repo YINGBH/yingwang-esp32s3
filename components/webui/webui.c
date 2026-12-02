@@ -536,15 +536,32 @@ static esp_err_t ota_post(httpd_req_t *req)
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad size");
         return ESP_FAIL;
     }
+    EXT_RAM_BSS_ATTR static char buf[4096];
+
+    /* 先收第一块校验镜像头（0xE9）。
+       原来直接 esp_ota_begin + 全量写入，传错文件时：
+       先花几秒擦 6MB，写完才在 esp_ota_end 报 invalid magic，
+       而且那会儿 httpd 已经把连接掐了，客户端只看到"连接被重置"，
+       完全不知道发生了什么。提前判掉既省擦除也能回一句人话。 */
+    int first = httpd_req_recv(req, buf, sizeof(buf));
+    if (first <= 0) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "recv");
+        return ESP_FAIL;
+    }
+    if ((uint8_t) buf[0] != 0xE9) {
+        httpd_resp_set_type(req, "text/plain; charset=utf-8");
+        httpd_resp_send(req, "不是固件镜像（头字节应为 0xE9），已取消", HTTPD_RESP_USE_STRLEN);
+        return ESP_OK;
+    }
+
     esp_ota_handle_t h = 0;
     if (esp_ota_begin(part, total, &h) != ESP_OK) {
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "ota begin");
         return ESP_FAIL;
     }
-    EXT_RAM_BSS_ATTR static char buf[4096];
     int got = 0;
     while (got < total) {
-        int n = httpd_req_recv(req, buf, sizeof(buf));
+        int n = (got == 0) ? first : httpd_req_recv(req, buf, sizeof(buf));
         if (n <= 0) {
             esp_ota_abort(h);
             httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "recv");

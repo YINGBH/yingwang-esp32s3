@@ -2,6 +2,7 @@
 #include "netstats.h"
 #include "tracker_scan.h"
 void ui_replay_boot_anim(int speed);
+bool app_web_toggle(void);   /* 启停板载网页，等价长按 BOOT */
 void ui_boot_hint(const char *text);
 void ui_unfreeze(void);
 #include "time_weather.h"
@@ -873,7 +874,13 @@ static void cli_task(void *arg)
             continue;
         }
 
-        if (cmd_is(line, "BOOTLOG")) {
+        if (cmd_is(line, "WEB")) {
+            /* 启停板载网页。没有它就只能靠长按 BOOT，无头环境没法测 HTTP 接口。 */
+            bool on = app_web_toggle();
+            printf("@{\"ok\":true,\"web\":%s,\"ip\":\"%s\"}\n",
+                   on ? "true" : "false", wifi_sta_ip());
+            fflush(stdout);
+        } else if (cmd_is(line, "BOOTLOG")) {
             uint32_t boots = 0, abn = 0;
             int last = -1;
             app_bootlog_get(&boots, &abn, &last);

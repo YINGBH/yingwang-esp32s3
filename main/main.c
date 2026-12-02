@@ -3041,6 +3041,33 @@ static volatile int s_pending_key = -1;
 static TaskHandle_t s_ui_task_h = NULL;
 static volatile int64_t s_key_at_us = 0;   /* 按键投递时刻，用来量响应延迟 */   /* 按键来了立刻叫醒界面任务 */
 
+/* 启停板载网页（长按 BOOT / 串口 WEB 共用）。
+   进去之后暂停其它后台，只留 WiFi+网页，避免抢内存和射频。 */
+bool app_web_toggle(void)
+{
+    if (s_web_mode) {
+        webui_stop();
+        s_web_mode = false;
+        time_weather_set_paused(false);
+        s_screen = SC_STATUS;
+        s_force_redraw = true;
+        ESP_LOGI(TAG, "网页：已停止，恢复其它后台");
+        return false;
+    }
+    if (webui_start() == ESP_OK) {
+        s_web_mode = true;
+        time_weather_set_paused(true);
+        /* 必须同时切到"网页"页：ui_task 里有"离开网页页就自动关网页"的保护，
+           否则刚起来 170ms 就被关掉（串口 WEB 命令踩过这个坑）。 */
+        s_screen = SC_WEB;
+        s_force_redraw = true;
+        ESP_LOGI(TAG, "网页：已启动 http://%s/", wifi_sta_ip());
+        return true;
+    }
+    ESP_LOGE(TAG, "网页服务启动失败，未进入专注模式");
+    return false;
+}
+
 void ui_press(int which)
 {
     if (which < 0 || which >= BSP_BTN_COUNT) {
@@ -3941,18 +3968,8 @@ static void poll_longpress(void)
                         ESP_LOGI(TAG, "长按：回到状态页");
                     } else if (s_screen == SC_WEB) {
                         /* 长按：启停板载网页；启动时暂停其它后台，只留 WiFi+网页 */
-                        if (s_web_mode) {
-                            webui_stop();
-                            s_web_mode = false;
-                            time_weather_set_paused(false);
-                            ESP_LOGI(TAG, "长按：关闭网页，恢复其它后台");
-                        } else if (webui_start() == ESP_OK) {
-                            s_web_mode = true;
-                            time_weather_set_paused(true);
-                            ESP_LOGI(TAG, "长按：启动网页，暂停其它后台");
-                        } else {
-                            ESP_LOGE(TAG, "网页服务启动失败，未进入专注模式");
-                        }
+                        /* 与串口 WEB 命令共用同一套逻辑 */
+                        app_web_toggle();
                         s_force_redraw = true;
                     } else if (s_screen == SC_INFO) {
                         /* manual weather: di kaichang an li ji gengxin tianqi */
