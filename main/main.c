@@ -1961,30 +1961,6 @@ static void render_alarms(void)
 
 
 
-/* 复位原因翻译成人话 */
-static const char *reset_text(esp_reset_reason_t r)
-{
-    switch (r) {
-    case ESP_RST_POWERON:  return "上电";
-    case ESP_RST_SW:       return "软复位";
-    case ESP_RST_PANIC:    return "崩溃";
-    case ESP_RST_INT_WDT:  return "中断看门狗";
-    case ESP_RST_TASK_WDT: return "任务看门狗";
-    case ESP_RST_WDT:      return "看门狗";
-    case ESP_RST_DEEPSLEEP:return "深睡唤醒";
-    case ESP_RST_BROWNOUT: return "掉电";
-    case ESP_RST_SDIO:     return "SDIO";
-    case ESP_RST_USB:      return "USB 复位";
-    case ESP_RST_JTAG:     return "JTAG 复位";
-    case ESP_RST_EXT:      return "外部复位";
-    case ESP_RST_EFUSE:    return "eFuse 错误";
-    case ESP_RST_PWR_GLITCH: return "电源毛刺";
-    case ESP_RST_CPU_LOCKUP: return "CPU 锁死";
-    case ESP_RST_UNKNOWN:  return "未知";
-    default:               return "其它";
-    }
-}
-
 /* 账号打码：系统页常被拍照/截图，长号只留前 3 后 4 */
 static void mask_user(char *dst, size_t cap, const char *src)
 {
@@ -2091,9 +2067,19 @@ static void render_sys(void)
     y = draw_row(y, "账号", umask, TH_FG);
 
     /* 底部：复位原因 + 提示 */
-    snprintf(buf, sizeof(buf), "%s", reset_text(esp_reset_reason()));
+    snprintf(buf, sizeof(buf), "%s", app_reset_text((int) esp_reset_reason()));
     bsp_display_text(6, 216, buf, TH_DIM, TH_BG, 1);
-    bsp_display_text(150, 216, "BOOT 重试", TH_DIM, TH_BG, 1);
+    {
+        uint32_t boots = 0, abn = 0;
+        app_bootlog_get(&boots, &abn, NULL);
+        if (abn > 0) {
+            /* 有异常重启才占用这块位置：正常时仍显示操作提示 */
+            snprintf(buf, sizeof(buf), "重启%u 崩%u", (unsigned) boots, (unsigned) abn);
+            bsp_display_text(150, 216, buf, TH_WARN, TH_BG, 1);
+        } else {
+            bsp_display_text(150, 216, "BOOT 重试", TH_DIM, TH_BG, 1);
+        }
+    }
 }
 
 /* UTF-8 字符字节数（只处理 1/2/3/4 字节常见情况） */
@@ -5143,7 +5129,7 @@ void app_main(void)
 {
     logring_start();       /* 越早越好：后面的日志都能留住 */
     ESP_LOGW(TAG, "复位原因：%s（code=%d）",
-             reset_text(esp_reset_reason()), (int) esp_reset_reason());
+             app_reset_text((int) esp_reset_reason()), (int) esp_reset_reason());
 #if BTN_SCAN_MODE
     button_scan_mode();
 #endif
@@ -5214,6 +5200,22 @@ void app_main(void)
         err = nvs_flash_init();
     }
     ESP_ERROR_CHECK(err);
+
+    /* 启动统计：跨重启累计"启动次数 / 异常重启次数"。
+       必须在 nvs_flash_init 之后、其它 NVS 用户之前。 */
+    app_bootlog_init();
+    {
+        uint32_t boots = 0, abn = 0;
+        int last = -1;
+        app_bootlog_get(&boots, &abn, &last);
+        if (abn > 0) {
+            ESP_LOGW(TAG, "启动统计：第 %u 次启动，累计异常重启 %u 次（上次：%s）",
+                     (unsigned) boots, (unsigned) abn,
+                     last >= 0 ? app_reset_text(last) : "未知");
+        } else {
+            ESP_LOGI(TAG, "启动统计：第 %u 次启动，无异常重启记录", (unsigned) boots);
+        }
+    }
 
     bg_init();      /* 自定义背景图存在 storage 分区 */
 

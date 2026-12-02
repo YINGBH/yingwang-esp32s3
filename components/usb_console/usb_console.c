@@ -85,23 +85,10 @@ static void reply(const char *json)
 }
 
 
-/* 复位原因：区分 USB 复位 / 看门狗 / 崩溃，排查"一连就重启"用 */
+/* 复位原因统一由 app_state 提供，避免多处各写一张表、措辞还不一致 */
 static const char *reset_reason_str(void)
 {
-    switch (esp_reset_reason()) {
-    case ESP_RST_POWERON:   return "上电";
-    case ESP_RST_EXT:       return "外部复位";
-    case ESP_RST_SW:        return "软件重启";
-    case ESP_RST_PANIC:     return "崩溃(panic)";
-    case ESP_RST_INT_WDT:   return "中断看门狗";
-    case ESP_RST_TASK_WDT:  return "任务看门狗";
-    case ESP_RST_WDT:       return "看门狗";
-    case ESP_RST_DEEPSLEEP: return "深睡唤醒";
-    case ESP_RST_BROWNOUT:  return "欠压";
-    case ESP_RST_SDIO:      return "SDIO";
-    case ESP_RST_USB:       return "USB 复位";
-    default:                return "其它";
-    }
+    return app_reset_text((int) esp_reset_reason());
 }
 
 static void reply_ok(void) { reply("{\"ok\":true}"); }
@@ -195,6 +182,16 @@ static void send_status(void)
     cJSON_AddNumberToObject(root, "heap", (double) heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
     cJSON_AddNumberToObject(root, "psram", (double) heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
     cJSON_AddNumberToObject(root, "uptime", (double) app_state_uptime_s());
+    {
+        /* 跨重启累计：第几次启动 / 异常重启几次 / 上次异常原因 */
+        uint32_t boots = 0, abn = 0;
+        int last = -1;
+        app_bootlog_get(&boots, &abn, &last);
+        cJSON_AddNumberToObject(root, "boots", (double) boots);
+        cJSON_AddNumberToObject(root, "abn", (double) abn);
+        cJSON_AddStringToObject(root, "abn_reason",
+                                (abn > 0 && last >= 0) ? app_reset_text(last) : "");
+    }
     cJSON_AddNumberToObject(root, "alarm_vol", beep_volume());
 
     {
@@ -876,7 +873,19 @@ static void cli_task(void *arg)
             continue;
         }
 
-        if (cmd_is(line, "GET")) {
+        if (cmd_is(line, "BOOTLOG")) {
+            uint32_t boots = 0, abn = 0;
+            int last = -1;
+            app_bootlog_get(&boots, &abn, &last);
+            printf("@{\"boots\":%u,\"abn\":%u,\"last\":\"%s\",\"this\":\"%s\"}\n",
+                   (unsigned) boots, (unsigned) abn,
+                   (abn > 0 && last >= 0) ? app_reset_text(last) : "",
+                   reset_reason_str());
+            fflush(stdout);
+        } else if (cmd_is(line, "BOOTCLR")) {
+            app_bootlog_clear();
+            reply_ok();
+        } else if (cmd_is(line, "GET")) {
             send_status();
         } else if (strncmp(line, "SET ", 4) == 0) {
             do_set(line + 4);

@@ -121,6 +121,16 @@ static esp_err_t state_get(httpd_req_t *req)
     cJSON_AddNumberToObject(root, "rssi", conn ? wifi_sta_rssi() : 0);
     cJSON_AddNumberToObject(root, "heap", (double) heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
     cJSON_AddNumberToObject(root, "uptime", (double) app_state_uptime_s());
+    {
+        /* 跨重启累计：第几次启动 / 异常重启几次 / 上次异常原因 */
+        uint32_t boots = 0, abn = 0;
+        int last = -1;
+        app_bootlog_get(&boots, &abn, &last);
+        cJSON_AddNumberToObject(root, "boots", (double) boots);
+        cJSON_AddNumberToObject(root, "abn", (double) abn);
+        cJSON_AddStringToObject(root, "abn_reason",
+                                (abn > 0 && last >= 0) ? app_reset_text(last) : "");
+    }
     time_weather_t tw;
     time_weather_get(&tw);
     char tbuf[40];

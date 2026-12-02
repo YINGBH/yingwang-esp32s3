@@ -51,6 +51,17 @@ const char *app_state_color(app_state_t st);
 /** 开机以来运行了多少秒 */
 uint32_t app_state_uptime_s(void);
 
+/* ── 启动统计（跨重启持久化） ─────────────────────
+ * 目的不是"修好"偶发崩溃，而是把它变成可测量的数字：
+ * 串口 GET / 网页里能看到"第 N 次启动、累计异常 M 次、上次异常原因"。
+ * 只统计真异常（panic / 看门狗 / 掉电 / CPU 锁死），
+ * USB 复位、软复位、上电这些正常重启不算，否则插拔一次 USB 就污染数据。
+ */
+const char *app_reset_text(int reason);
+void app_bootlog_init(void);
+void app_bootlog_get(uint32_t *boots, uint32_t *abn, int *last_reason);
+void app_bootlog_clear(void);
+
 /* ── 网页发来的动作 ───────────────────────────── */
 void app_state_request(uint32_t actions);
 
