@@ -273,6 +273,29 @@ static void line(int x0, int y0, int x1, int y1, int w, int ink)
     }
 }
 
+/* 11x11 小图标：太阳 / 月亮，给日出日落那一行用。
+   实测 9px 时芯只有 5px、8 根光芒挤在一起，屏上糊成一团黑点；
+   11px（芯 r=2 + 光芒到 r=5）在同倍率下才认得出是太阳。 */
+static void sun_icon(int x, int y)
+{
+    fill_circle(x + 5, y + 5, 2, INK_BLACK);
+    static const int8_t d[8][2] = {
+        { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 },
+        { 1, 1 }, { 1, -1 }, { -1, 1 }, { -1, -1 },
+    };
+    for (int i = 0; i < 8; i++) {
+        line(x + 5 + d[i][0] * 3, y + 5 + d[i][1] * 3,
+             x + 5 + d[i][0] * 5, y + 5 + d[i][1] * 5, 1, INK_BLACK);
+    }
+}
+
+static void moon_icon(int x, int y)
+{
+    fill_circle(x + 5, y + 5, 5, INK_BLACK);
+    fill_circle(x + 8, y + 4, 4, INK_WHITE);   /* 挖掉右上，留个粗月牙 */
+}
+
+
 /* ================================================================ 文字 */
 
 /* 取字符串前 maxc 个字符（UTF-8 安全）。日历格只有 26px，12px 字最多塞两个 */
@@ -1315,59 +1338,38 @@ static void draw_info(void)
                 put_px(x, py0 + 64, false);
             }
 
-            /* 日出 / 日落：一行横排（可用 SET esl_opts 关掉）
-               12px 字库里 ASCII 是 8px 宽，两个"日X小时:分"正好 120px，
-               面板 124px 放得下；万一放不下（时间带前导 0 等）自动换成单字标签 */
+            /* 日出 / 日落：一行「☀ 7:27  ☾ 17:10」
+               原来写「日出7:27 日落17:10」：12px 汉字一行要 122px，
+               面板可用只有 120px，于是永远命中"缩成一个字"的兜底，
+               屏上实际是「升7:27 落17:10」——既丢了语义，又顶到右边框。
+               改成 9px 小图标 + 12px 时间，总宽 104px，宽松放得下。 */
             if (s_opts & ESL_OPT_SUN) {
-            {
-                char s1[24], s2[24];
+                char t1[12], t2[12];
                 int sh = 0, sm = 0, eh = 0, em = 0;
                 bool ok1 = tw.daily_valid && tw.sunrise[0] != '\0';
                 bool ok2 = tw.daily_valid && tw.sunset[0] != '\0';
-                if (ok1) {
-                    sscanf(tw.sunrise, "%d:%d", &sh, &sm);
+                if (ok1 && sscanf(tw.sunrise, "%d:%d", &sh, &sm) != 2) {
+                    ok1 = false;
                 }
-                if (ok2) {
-                    sscanf(tw.sunset, "%d:%d", &eh, &em);
+                if (ok2 && sscanf(tw.sunset, "%d:%d", &eh, &em) != 2) {
+                    ok2 = false;
                 }
-                if (ok1) {
-                    snprintf(s1, sizeof(s1), "日出%d:%02d", sh, sm);
-                } else {
-                    snprintf(s1, sizeof(s1), "日出--:--");
+                snprintf(t1, sizeof(t1), ok1 ? "%d:%02d" : "--:--", sh, sm);
+                snprintf(t2, sizeof(t2), ok2 ? "%d:%02d" : "--:--", eh, em);
+
+                const int ty = py0 + 67;        /* 12px 行：底 121，边框 124 */
+                const int iy = py0 + 67;        /* 11px 图标与文字上沿对齐 */
+                int wt1 = text12_w(t1), wt2 = text12_w(t2);
+                int total = 12 + wt1 + 8 + 12 + wt2;    /* 图标 11 + 间距 1 */
+                int x = px0 + (pw_use - total) / 2;
+                if (x < px0 + 2) {
+                    x = px0 + 2;
                 }
-                if (ok2) {
-                    snprintf(s2, sizeof(s2), "日落%d:%02d", eh, em);
-                } else {
-                    snprintf(s2, sizeof(s2), "日落--:--");
-                }
-                int w1 = text12_w(s1), w2 = text12_w(s2);
-                if (w1 + w2 + 2 > pw_use) {
-                    /* 还是太宽：标签缩成一个字，保证不撞边 */
-                    if (ok1) {
-                        snprintf(s1, sizeof(s1), "升%d:%02d", sh, sm);
-                    } else {
-                        snprintf(s1, sizeof(s1), "升--:--");
-                    }
-                    if (ok2) {
-                        snprintf(s2, sizeof(s2), "落%d:%02d", eh, em);
-                    } else {
-                        snprintf(s2, sizeof(s2), "落--:--");
-                    }
-                    w1 = text12_w(s1);
-                    w2 = text12_w(s2);
-                }
-                /* 用 pw_use（已扣掉右侧 4px 黑边）居中，否则会压到右黑边 */
-                int x1 = px0 + (pw_use - (w1 + w2 + 2)) / 2;
-                if (x1 + w1 + 2 + w2 > px0 + pw_use) {   /* 右边界保护 */
-                    x1 = px0 + pw_use - (w1 + w2 + 2);
-                }
-                if (x1 < px0 + 1) {
-                    x1 = px0 + 1;
-                }
-                /* 上移 2px：行底 121，离底部黑边(124)留 2px 空隙 */
-                text12(s1, x1, py0 + 68, INK_BLACK);
-                text12(s2, x1 + w1 + 2, py0 + 68, INK_BLACK);
-            }
+                sun_icon(x, iy);
+                text12(t1, x + 12, ty, INK_BLACK);
+                int x2 = x + 12 + wt1 + 8;
+                moon_icon(x2, iy);
+                text12(t2, x2 + 12, ty, INK_BLACK);
             }
         } else {
             /* 没天气数据：面板中间写一行提示，不画框（框看起来像乱码） */

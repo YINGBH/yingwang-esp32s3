@@ -483,6 +483,15 @@ static void text_clip_px(const char *src, char *dst, size_t cap, int maxpx, uint
         size_t len = (b < 0x80) ? 1
                      : ((b & 0xE0) == 0xC0) ? 2
                      : ((b & 0xF0) == 0xE0) ? 3 : 4;
+        /* 先确认这个码点完整：天气描述被按字节截断时末尾可能只剩半个汉字，
+           直接 memcpy(len) 会越过 '\0' 把栈上的旧数据当笔画画出去。 */
+        size_t room = 0;
+        while (room < len && src[room] != '\0') {
+            room++;
+        }
+        if (room < len) {
+            break;
+        }
         char one[8] = { 0 };
         memcpy(one, src, len);
         int w = bsp_display_text_width(one, scale);
@@ -4656,8 +4665,8 @@ static void app_mem_tidy(const char *why)
 
     size_t fi = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
     size_t fb = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
-    if (fb < 60000) {
-        ESP_LOGW(TAG, "内存整理(%s)：空闲 %uKB 最大块 %uKB —— 低于推送门槛 60KB",
+    if (fb < 24000) {
+        ESP_LOGW(TAG, "内存整理(%s)：空闲 %uKB 最大块 %uKB —— 低于推送门槛 24KB",
                  why, (unsigned) (fi / 1024), (unsigned) (fb / 1024));
     } else {
         ESP_LOGI(TAG, "内存整理(%s)：空闲 %uKB 最大块 %uKB",

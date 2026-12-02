@@ -12,8 +12,13 @@
 static const char *TAG = "netstats";
 
 /* 仓库里的汇总文件（板子只读） */
-#define NETSTATS_URL  "https://raw.githubusercontent.com/YINGBH/yingwang-esp32s3/main/stats/latest.json"
-#define NETSTATS_URL2 "http://raw.githubusercontent.com/YINGBH/yingwang-esp32s3/main/stats/latest.json"
+/* raw.githubusercontent.com 在校园网/部分国内网络直接被墙（连接都建不起来，
+   日志里是 ESP_ERR_HTTP_CONNECT），统计页因此长期显示破折号。
+   jsDelivr 走的是 CDN，和在线日历同一个源，实测可达；raw 留作兜底。
+   代价是 jsDelivr 对 @main 有缓存（小时级），排行榜数字可能滞后一点，
+   比"永远拉不到"好。 */
+#define NETSTATS_URL  "https://cdn.jsdelivr.net/gh/YINGBH/yingwang-esp32s3@main/stats/latest.json"
+#define NETSTATS_URL2 "https://raw.githubusercontent.com/YINGBH/yingwang-esp32s3/main/stats/latest.json"
 
 #define BUCKETS 99
 

@@ -676,6 +676,12 @@ uint32_t time_weather_update_count(void)
 /* 手动强制刷新：不管现在几点、有没有数据，都立刻拉一次全量数据 */
 void time_weather_force_refresh(void)
 {
+    /* 网页专注模式下任务整段跳过拉取，这里若照旧把 s_manual_state 置 1，
+       界面上的"刷新中"就永远转下去（再没有人把它改成 2/3）。 */
+    if (s_tw_paused) {
+        ESP_LOGW(TAG, "网页专注模式下不拉天气，先退出网页模式");
+        return;
+    }
     s_refresh_now = true;
     s_manual_state = 1;
     s_manual_ms = esp_timer_get_time() / 1000;

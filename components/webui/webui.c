@@ -206,21 +206,52 @@ static esp_err_t state_get(httpd_req_t *req)
     return e;
 }
 
+/* 读满整个请求体。httpd_req_recv() 一次不一定返回全部数据（慢速客户端、
+   分块发送、TCP 窗口小的时候都会只给一部分），原来只调一次，于是大一点的
+   表单会被悄悄截断：JSON 解析失败只回 "bad json"，看不出是被截断的。
+   返回：>0 长度；-1 连接错误；-2 超缓冲；-3 超时。 */
+static int recv_body_full(httpd_req_t *req, char *buf, size_t cap)
+{
+    size_t want = (size_t) req->content_len;
+    if (want >= cap) {
+        return -2;
+    }
+    if (want == 0) {                 /* 没声明长度（少见）：按一次读处理 */
+        int n = httpd_req_recv(req, buf, cap - 1);
+        if (n == HTTPD_SOCK_ERR_TIMEOUT) return -3;
+        if (n <= 0) return -1;
+        buf[n] = '\0';
+        return n;
+    }
+    size_t got = 0;
+    while (got < want) {
+        int n = httpd_req_recv(req, buf + got, want - got);
+        if (n == HTTPD_SOCK_ERR_TIMEOUT) return -3;
+        if (n <= 0) return -1;
+        got += (size_t) n;
+    }
+    buf[got] = '\0';
+    return (int) got;
+}
+
 /* /api/set：JSON {"ssid":"..","wifi_pass":"..","ddl1":"期末 01-15","tt1":"..."} */
 static esp_err_t set_post(httpd_req_t *req)
 {
     /* 7 天课表一次提交会超过 1KB，留够余量（httpd 的 body 缓冲是 static，不占栈） */
     static char body[3072];
-    int ret = httpd_req_recv(req, body, sizeof(body) - 1);
-    if (ret == HTTPD_SOCK_ERR_TIMEOUT) {
+    int ret = recv_body_full(req, body, sizeof(body));
+    if (ret == -3) {
         httpd_resp_send_408(req);
+        return ESP_FAIL;
+    }
+    if (ret == -2) {
+        httpd_resp_send_err(req, HTTPD_413_CONTENT_TOO_LARGE, "body too large");
         return ESP_FAIL;
     }
     if (ret <= 0) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "no body");
         return ESP_FAIL;
     }
-    body[ret] = '\0';
 
     cJSON *j = cJSON_Parse(body);
     if (j == NULL) {
@@ -428,8 +459,8 @@ static esp_err_t shot_get(httpd_req_t *req)
 static esp_err_t cmd_post(httpd_req_t *req)
 {
     static char body[256];
-    int ret = httpd_req_recv(req, body, sizeof(body) - 1);
-    if (ret == HTTPD_SOCK_ERR_TIMEOUT) {
+    int ret = recv_body_full(req, body, sizeof(body));
+    if (ret == -3) {
         httpd_resp_send_408(req);
         return ESP_FAIL;
     }
@@ -437,7 +468,6 @@ static esp_err_t cmd_post(httpd_req_t *req)
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "no body");
         return ESP_FAIL;
     }
-    body[ret] = '\0';
     char resp[96];
     if (strncmp(body, "KEY ", 4) == 0) {
         int k = atoi(body + 4);
