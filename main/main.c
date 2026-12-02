@@ -3817,9 +3817,12 @@ static void esl_schedule_task(void *arg)
                                只看总空闲会误判（碎片多时总空闲够、最大块不够） */
                             fbk = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
                         }
-                        if (fbk < 60000) {
+                        if (fbk < 24000) {
                             /* 注意：这里绝对不能 continue，否则会跳过末尾的
-                               vTaskDelay，变成 10ms 一次的刷屏死循环 */
+                               vTaskDelay，变成 10ms 一次的刷屏死循环。
+                               门槛 24K：BLE 栈分多块申请，实测最大块 26K 时整次
+                               推图能走完；原来卡 60K，长期达不到，定时推送几乎
+                               永远被跳过（手动推却正常）。 */
                             ESP_LOGW(TAG, "内存碎片太多（空闲 %uKB，最大块 %uKB），5 分钟后再试",
                                      (unsigned) (fi / 1024), (unsigned) (fbk / 1024));
                             retry_at_ms = esp_timer_get_time() / 1000 + 5LL * 60 * 1000;
@@ -5260,7 +5263,7 @@ void app_main(void)
 
     cal_remote_init();                       /* 载入上次存下来的在线日历 */
     cal_remote_set_url(cfg.cal_url);
-    xTaskCreate(cal_refresh_task, "cal", 8192, NULL, 3, NULL);
+    xTaskCreate(cal_refresh_task, "cal", 6144, NULL, 3, NULL);
 
     bsp_display_backlight(cfg.brightness);
     last_input_set(now_ms());          /* 电源管理：从现在开始算空闲 */
@@ -5286,7 +5289,7 @@ void app_main(void)
     /* 板载网页不随开机启动：在「网页」页长按 BOOT 才开启，避免常驻占用资源/射频 */
 
     /* 墨水屏页面预渲染（独立任务，每 5 分钟一次） */
-    xTaskCreate(esl_pre_task, "eslpre", 4096, NULL, 1, NULL);
+    xTaskCreate(esl_pre_task, "eslpre", 3072, NULL, 1, NULL);
 
 #if ENABLE_PERIODIC_ESL_PUSH
     /* 定时推价签（已默认关闭，见 ENABLE_PERIODIC_ESL_PUSH 说明） */
@@ -5294,7 +5297,7 @@ void app_main(void)
 #endif
 
     /* 夜间 WiFi 省电：23:00-07:00 只在整点开一会儿 */
-    xTaskCreate(night_wifi_task, "nightwifi", 4096, NULL, 2, NULL);
+    xTaskCreate(night_wifi_task, "nightwifi", 3072, NULL, 2, NULL);
 
     /* USB 复位（打开串口调试）时只等几秒，WiFi 在后台继续连 */
     /* USB 复位是调试场景：界面先出来，WiFi 后台连。

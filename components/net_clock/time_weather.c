@@ -44,7 +44,10 @@ static char s_city[32] = "北京";
 static volatile bool s_refresh_now = false;
 static int s_fail_streak = 0;
 /* 手动刷新的结果，给界面显示用 */
-static volatile int  s_manual_state = 0;   /* 0=无 1=进行中 2=成功 3=失败 */
+static volatile int  s_manual_state = 0;
+/* 手动刷新要立刻生效：任务平时 1 秒轮询一次，平均白等 0.5 秒。
+   存句柄，强制刷新时直接 notify，当拍就进拉取流程。 */
+static TaskHandle_t s_clock_task = NULL;   /* 0=无 1=进行中 2=成功 3=失败 */
 static volatile int64_t s_manual_ms = 0;
 static volatile uint32_t s_last_ok_epoch = 0;
 /* 时间是否由 SNTP 精确对过。NVS 兜底恢复的时间只保证"年份有效"，
@@ -129,11 +132,27 @@ static bool fetch_weather(void)
    天气一直不更新。12K 足够 esp_http_client + socket + 解析。 */
 #define TLS_MIN_CONTIG 12000
 
-    size_t block_int = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
-    if (block_int < TLS_MIN_CONTIG) {
-        ESP_LOGW(TAG, "内存碎片（最大连续块 %uK < %uK），这次先不拉天气",
-                 (unsigned) (block_int / 1024), (unsigned) (TLS_MIN_CONTIG / 1024));
-        return false;
+    /* 碎片是瞬时的：开机/登录/刷屏时最大块会短暂掉到 10K 左右，
+       等 200ms 往往就回到 30K+。最多等 600ms 再放弃，
+       比「点一下直接失败、再空等 1.5 秒重试」体验好得多。 */
+    {
+        bool mem_ok = false;
+        for (int try_i = 0; try_i < 4 && !mem_ok; try_i++) {
+            size_t blk = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+            if (blk >= TLS_MIN_CONTIG) {
+                mem_ok = true;
+                break;
+            }
+            if (try_i < 3) {
+                vTaskDelay(pdMS_TO_TICKS(200));
+            } else {
+                ESP_LOGW(TAG, "内存碎片（最大连续块 %uK < %uK），这次先不拉天气",
+                         (unsigned) (blk / 1024), (unsigned) (TLS_MIN_CONTIG / 1024));
+            }
+        }
+        if (!mem_ok) {
+            return false;
+        }
     }
 
     EXT_RAM_BSS_ATTR static char resp[RESP_MAX];
@@ -488,6 +507,8 @@ static void clock_task(void *arg)
        不能阻塞 app_main，否则屏幕迟迟不亮、界面任务起不来 */
     sync_time();
 
+    s_clock_task = xTaskGetCurrentTaskHandle();
+
     /* 开机第一次进来就拉一次（否则要等到早上 8 点才有数据） */
     bool first = true;
     int last_yday = -1;              /* 保留（小时制不再用它） */
@@ -611,7 +632,8 @@ static void clock_task(void *arg)
             }
         }
 
-        vTaskDelay(pdMS_TO_TICKS(1000));
+        /* 等 1 秒，或被 time_weather_force_refresh() 立刻唤醒 */
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
     }
 }
 
@@ -658,6 +680,9 @@ void time_weather_force_refresh(void)
     s_manual_state = 1;
     s_manual_ms = esp_timer_get_time() / 1000;
     ESP_LOGI(TAG, "手动触发天气更新");
+    if (s_clock_task != NULL) {
+        xTaskNotifyGive(s_clock_task);      /* 别等下一个 1 秒 tick */
+    }
 }
 
 /* 界面用：距上次成功拉取多少秒（0 = 不知道） */

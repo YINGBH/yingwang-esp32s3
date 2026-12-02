@@ -248,7 +248,7 @@ void flog_start(void)
                  FLOG_PAGES, FLOG_PAGES * 4);
     }
 
-    xTaskCreate(flog_task, "flog", 4096, NULL, 1, &s_task);
+    xTaskCreate(flog_task, "flog", 3072, NULL, 1, &s_task);
 }
 
 void flog_append(const char *text, size_t len)
