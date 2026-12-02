@@ -337,10 +337,13 @@ esp_err_t cal_remote_fetch(int year, bool force)
 
     /* 同样要开 TLS，内存紧的时候先不拉，别和蓝牙抢。
        用最大连续块而非总空闲：真机见过空闲 66K 但最大块 31K，握手直接失败。 */
-    size_t block_int = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
-    if (block_int < 35000) {
-        ESP_LOGW(TAG, "内存碎片（最大连续块 %uK），这次先不更新日历",
-                 (unsigned) (block_int / 1024));
+    /* 本工程开了 CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC，握手缓冲全部来自 PSRAM
+       （esp_mbedtls_mem_calloc -> MALLOC_CAP_SPIRAM），这里却按内部 RAM 的
+       最大连续块（长期 31K）判断，导致日历永远不更新。改查 PSRAM。 */
+    size_t block_psram = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
+    if (block_psram < 65536) {
+        ESP_LOGW(TAG, "PSRAM 碎片（最大连续块 %uK），这次先不更新日历",
+                 (unsigned) (block_psram / 1024));
         return ESP_ERR_NO_MEM;
     }
 

@@ -124,10 +124,10 @@ static bool fetch_weather(void)
         return false;
     }
 
-/* TLS 握手要的是"连续"内存，不是总空闲。
-   真机实测：空闲 66K 但最大块只剩 31K 时握手必 EAGAIN。
-   看门狗/ESL 推送都已经改用 largest_free_block，这里不能再落后。 */
-#define TLS_MIN_CONTIG 30000   /* 低于此值不发 HTTPS/HTTP TLS 握手 */
+/* 这里两个接口（open-meteo / air-quality）都是**明文 http**，不做 TLS 握手，
+   不需要 30K 级连续块；真机内部 RAM 最大块长期只有 31K，卡在门槛边缘就会
+   天气一直不更新。12K 足够 esp_http_client + socket + 解析。 */
+#define TLS_MIN_CONTIG 12000
 
     size_t block_int = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
     if (block_int < TLS_MIN_CONTIG) {

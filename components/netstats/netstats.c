@@ -112,7 +112,9 @@ esp_err_t netstats_refresh(void)
             cJSON *it = cJSON_GetArrayItem(jb, i);
             buckets[i] = cJSON_IsNumber(it) ? it->valueint : 0;
         }
-        good = users > 0;
+        /* users==0 是合法状态（仓库刚建 / 还没人上报），
+           不能因为「0 个用户」就判定拉取失败。 */
+        good = true;
     }
     cJSON_Delete(root);
 

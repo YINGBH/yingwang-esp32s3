@@ -163,9 +163,14 @@ static esp_err_t load_locked(void)
         s_err = err;
         return s_err;
     }
-    uint8_t *copy = heap_caps_malloc(need, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    /* BUG-42: 权重起始 = copy + 72，必须保证 copy 自身 8 字节对齐。
+       之前用 heap_caps_malloc，PSRAM 只给 4 字节对齐，下面那句
+       「向上对齐到 8」会把 data 往后推 4 字节 = 2 个 int16，
+       8 个张量整体错位：模型照样输出置信度 1.00，但结果是垃圾
+       （表现为验证码 100% 认错、置信度却满分）。 */
+    uint8_t *copy = heap_caps_aligned_alloc(8, need, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (copy == NULL) {
-        copy = heap_caps_malloc(need, MALLOC_CAP_8BIT);
+        copy = heap_caps_aligned_alloc(8, need, MALLOC_CAP_8BIT);
     }
     if (copy == NULL) {
         esp_partition_munmap(h);
@@ -177,9 +182,15 @@ static esp_err_t load_locked(void)
     esp_partition_munmap(h);           /* 映射只在这段时间内有效 */
     p = copy;
 
-    /* 对齐到 8 字节（头部 72 字节本身已对齐，保留写法兼容格式微调） */
+    /* 头部 72 字节，copy 已按 8 字节对齐，权重起点天然 8 字节对齐。
+       不再做「向上取整」——copy 没对齐时会静默错位 4 字节。 */
     const int16_t *data = (const int16_t *) (p + 8 + 8 * 8);
-    data = (const int16_t *) (((uintptr_t) data + 7) & ~(uintptr_t) 7);
+    if (((uintptr_t) data & 7u) != 0) {
+        ESP_LOGE(TAG, "权重起点未 8 字节对齐（%p），拒绝加载", (void *) data);
+        free(copy);
+        s_err = ESP_ERR_INVALID_STATE;
+        return s_err;
+    }
 
     /* counts 是"元素个数"（int16 个数），不是字节数！
        以前这里写成 counts[i] / 2，每个张量只读了一半、后面全部错位，
