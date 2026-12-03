@@ -62,6 +62,29 @@ void app_bootlog_init(void);
 void app_bootlog_get(uint32_t *boots, uint32_t *abn, int *last_reason);
 void app_bootlog_clear(void);
 
+/* ── 联网/登录事件（跨重启保留最近 8 条） ─────────
+ * 解决"早上 6 点到底登没登录"这类问题：串口日志是 100 行环形缓冲，
+ * 插电时每 15 秒一条探测，只够 25 分钟，6 点的记录早被冲掉。
+ * 这里只记关键节点（开网/上线/登录成功/登录失败/掉线），量很小，
+ * 写 NVS 不会磨损，跨重启还能查。
+ */
+enum {
+    APP_EVT_ONLINE = 0,     /* 探测 204 判定在线（没有提交门户登录） */
+    APP_EVT_LOGIN_OK,       /* 门户登录成功 */
+    APP_EVT_LOGIN_FAIL,     /* 门户登录失败（code=portal_login_t） */
+    APP_EVT_DROP,           /* WiFi 掉线 */
+    APP_EVT_NET_ON,         /* 早上 6 点重新开网 */
+    APP_EVT_NET_OFF,        /* 夜里关网 */
+    APP_EVT_KIND_NUM
+};
+
+const char *app_evt_name(uint8_t kind);
+/** 记一条事件。code 含义随 kind，登录失败时是 portal_login_t */
+void app_evt_add(uint8_t kind, uint8_t code);
+/** 把最近的事件格式化成若干行 JSON，返回条数；cap 不够就截断 */
+int app_evt_dump(char *out, size_t cap);
+void app_evt_clear(void);
+
 /* ── 网页发来的动作 ───────────────────────────── */
 void app_state_request(uint32_t actions);
 

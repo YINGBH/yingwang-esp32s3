@@ -4713,22 +4713,27 @@ static bool do_login_round(const portal_wlan_t *w)
     switch (r) {
     case PORTAL_LOGIN_OK:
         ESP_LOGI(TAG, "登录成功");
+        app_evt_add(APP_EVT_LOGIN_OK, 0);   /* code=0：真提交了账号密码并成功 */
         set_state(ST_ONLINE, "登录成功");
         ui_back_to_clock();          /* 认证完成回时钟页，别把用户留在状态页 */
         break;
     case PORTAL_LOGIN_ALREADY:
         ESP_LOGI(TAG, "账号已在线：%s", msg);
+        app_evt_add(APP_EVT_LOGIN_OK, 1);      /* code=1：门户说账号本来就在线 */
         set_state(ST_ONLINE, "账号已在线");
         ui_back_to_clock();
         break;
     case PORTAL_LOGIN_CAPTCHA:
+        app_evt_add(APP_EVT_LOGIN_FAIL, (uint8_t) r);
         set_state(ST_ERROR, "验证码错误");
         break;
     case PORTAL_LOGIN_FAILED:
+        app_evt_add(APP_EVT_LOGIN_FAIL, (uint8_t) r);
         ESP_LOGE(TAG, "登录失败：%s", msg);
         set_state(ST_ERROR, msg[0] ? msg : "服务器拒绝");
         break;
     default:
+        app_evt_add(APP_EVT_LOGIN_FAIL, (uint8_t) r);
         set_state(ST_ERROR, "网络错误");
         break;
     }
@@ -4923,6 +4928,7 @@ static void night_wifi_task(void *arg)
                     }
                     wifi_sta_power(true);
                     ESP_LOGW(TAG, "06:00 到了：重新打开 WiFi，等联网后自动认证");
+                    app_evt_add(APP_EVT_NET_ON, 0);
                     set_state(ST_WIFI, "早上开网");
                 }
 
@@ -5572,6 +5578,7 @@ void app_main(void)
 
         if (was_connected && !connected) {
             stats_note_drop();
+            app_evt_add(APP_EVT_DROP, 0);
             s_hold_state = false;    /* 真掉线了：重新允许显示"检测中" */
             set_state(ST_WIFI, "掉线重连");
         }
@@ -5935,6 +5942,11 @@ void app_main(void)
             }
             portal_client_set_my_ip(wifi_sta_ip());   /* 登录时用当前 IP */
             s_hold_state = false;                     /* 已经在线，恢复正常状态显示 */
+            if (first_online) {
+                /* 只记"离线→在线"这一次，否则每 15 秒一条把环形记录刷满。
+                   这条表示"探测直接 204、没有提交门户登录"。 */
+                app_evt_add(APP_EVT_ONLINE, 0);
+            }
             set_state(ST_ONLINE, wifi_sta_ip());
             esl_ble_set_net_ready(true);      /* 允许推价签 */
             esl_ble_note_authed();        /* 墨水屏状态取最近 10 分钟的记录 */

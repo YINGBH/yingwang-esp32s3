@@ -892,6 +892,18 @@ static void cli_task(void *arg)
         } else if (cmd_is(line, "BOOTCLR")) {
             app_bootlog_clear();
             reply_ok();
+        } else if (cmd_is(line, "EVT")) {
+            /* 最近 8 条联网/登录事件（跨重启保留），排查"早上 6 点登没登录"用 */
+            static char ebuf[768];
+            int n = app_evt_dump(ebuf, sizeof(ebuf));
+            printf("@{\"ok\":true,\"n\":%d}\n", n);
+            if (n > 0) {
+                printf("%s", ebuf);
+            }
+            fflush(stdout);
+        } else if (cmd_is(line, "EVTCLR")) {
+            app_evt_clear();
+            reply_ok();
         } else if (cmd_is(line, "GET")) {
             send_status();
         } else if (strncmp(line, "SET ", 4) == 0) {

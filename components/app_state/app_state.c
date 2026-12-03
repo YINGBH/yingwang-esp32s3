@@ -12,6 +12,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 #include "esp_log.h"
 #include "esp_system.h"
@@ -277,4 +278,127 @@ void app_bootlog_clear(void)
     nvs_erase_key(h, "last");
     nvs_commit(h);
     nvs_close(h);
+}
+
+/* ── 联网/登录事件环形记录 ─────────────────────────────────────────
+ * 8 条，整块写 NVS（68 字节）。事件一天也就几条，磨损可以忽略。
+ * 时间用 epoch 秒；SNTP 没对上时存 0，打印成 "--"，避免显示 1970。
+ */
+#define EVT_NS   "evt"
+#define EVT_MAX  8
+
+typedef struct {
+    int32_t ts;
+    uint8_t kind;
+    uint8_t code;
+    uint8_t rsv[2];
+} evt_rec_t;
+
+typedef struct {
+    uint16_t cnt;
+    uint16_t next;
+    evt_rec_t r[EVT_MAX];
+} evt_ring_t;
+
+static evt_ring_t s_evt;
+static bool s_evt_loaded = false;
+
+static void evt_load(void)
+{
+    if (s_evt_loaded) {
+        return;
+    }
+    s_evt_loaded = true;
+    memset(&s_evt, 0, sizeof(s_evt));
+    nvs_handle_t h;
+    if (nvs_open(EVT_NS, NVS_READONLY, &h) == ESP_OK) {
+        size_t n = sizeof(s_evt);
+        if (nvs_get_blob(h, "ring", &s_evt, &n) != ESP_OK || n != sizeof(s_evt)) {
+            memset(&s_evt, 0, sizeof(s_evt));
+        }
+        nvs_close(h);
+    }
+}
+
+const char *app_evt_name(uint8_t kind)
+{
+    switch (kind) {
+    case APP_EVT_ONLINE:     return "在线";
+    case APP_EVT_LOGIN_OK:   return "登录成功";
+    case APP_EVT_LOGIN_FAIL: return "登录失败";
+    case APP_EVT_DROP:       return "掉线";
+    case APP_EVT_NET_ON:     return "开网";
+    case APP_EVT_NET_OFF:    return "关网";
+    default:                 return "?";
+    }
+}
+
+void app_evt_add(uint8_t kind, uint8_t code)
+{
+    evt_load();
+    time_t now = time(NULL);
+    evt_rec_t *e = &s_evt.r[s_evt.next % EVT_MAX];
+    e->ts = (now >= 1600000000L) ? (int32_t) now : 0;
+    e->kind = kind;
+    e->code = code;
+    s_evt.next = (uint16_t) ((s_evt.next + 1) % EVT_MAX);
+    if (s_evt.cnt < 0xFFFF) {
+        s_evt.cnt++;
+    }
+    nvs_handle_t h;
+    if (nvs_open(EVT_NS, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_blob(h, "ring", &s_evt, sizeof(s_evt));
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
+
+int app_evt_dump(char *out, size_t cap)
+{
+    if (out == NULL || cap == 0) {
+        return 0;
+    }
+    evt_load();
+    out[0] = '\0';
+    size_t used = 0;
+    int n = s_evt.cnt < EVT_MAX ? s_evt.cnt : EVT_MAX;
+    int printed = 0;
+    /* 从最旧的开始打：next 指向下一条要写的位置，往前推 n 条就是最旧 */
+    for (int i = 0; i < n; i++) {
+        int idx = (s_evt.next + EVT_MAX - n + i) % EVT_MAX;
+        evt_rec_t *e = &s_evt.r[idx];
+        if (e->kind == 0 && e->ts == 0 && e->code == 0) {
+            continue;   /* 空槽 */
+        }
+        char tb[24] = "--";
+        if (e->ts > 0) {
+            time_t t = (time_t) e->ts;
+            struct tm tmv;
+            localtime_r(&t, &tmv);
+            snprintf(tb, sizeof(tb), "%02d-%02d %02d:%02d:%02d",
+                     tmv.tm_mon + 1, tmv.tm_mday,
+                     tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+        }
+        int w = snprintf(out + used, cap - used,
+                         "{\"t\":\"%s\",\"k\":\"%s\",\"c\":%u}\n",
+                         tb, app_evt_name(e->kind), (unsigned) e->code);
+        if (w <= 0 || (size_t) w >= cap - used) {
+            break;
+        }
+        used += (size_t) w;
+        printed++;
+    }
+    return printed;
+}
+
+void app_evt_clear(void)
+{
+    memset(&s_evt, 0, sizeof(s_evt));
+    s_evt_loaded = true;
+    nvs_handle_t h;
+    if (nvs_open(EVT_NS, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_erase_key(h, "ring");
+        nvs_commit(h);
+        nvs_close(h);
+    }
 }
