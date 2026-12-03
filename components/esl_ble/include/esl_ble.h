@@ -34,6 +34,9 @@ void esl_ble_set_net_ready(bool ready);
 /** 预渲染画面（推送前调用，避免在蓝牙会话里实时计算） */
 esp_err_t esl_ble_prepare(bool info);
 
+/** 是否已有一张可用的预渲染画面（缓存被 set_ui 作废后为 false） */
+bool esl_ble_cache_valid(void);
+
 /** 记录一次"认证成功"：墨水屏状态取最近 10 分钟内的记录 */
 void esl_ble_note_authed(void);
 

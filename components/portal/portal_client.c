@@ -862,6 +862,30 @@ static portal_probe_t probe_portal_by_ip(portal_wlan_t *out)
         }
     }
 
+    /* DNS 已死时，下面那条"域名触发跳转"必然再白等 4×4 秒（getaddrinfo 202）。
+       先用门户 IP 问 open_index（全程不用 DNS）：能拿到登录页就直接判定需要登录。
+       实测这一条能把卡"检测中"的时间从 ~36 秒压到 ~12 秒。 */
+    {
+        portal_load_wlan();
+        portal_wlan_t cand = s_wlan;
+        if (cand.wlan_ac_ip[0] == '\0') {
+            strlcpy(cand.wlan_ac_ip, site_ac_ip(), sizeof(cand.wlan_ac_ip));
+        }
+        if (cand.ssid[0] == '\0') {
+            strlcpy(cand.ssid, site_ssid(), sizeof(cand.ssid));
+        }
+        if (cand.wlan_user_ip[0] == '\0' && s_my_ip[0] != '\0') {
+            strlcpy(cand.wlan_user_ip, s_my_ip, sizeof(cand.wlan_user_ip));
+        }
+        if (cand.wlan_user_ip[0] != '\0' && portal_open_index(&cand) == 0) {
+            if (out) {
+                *out = cand;
+            }
+            ESP_LOGW(TAG, "DNS 不可用，门户 IP open_index=200（跳过域名兜底）—— 判定需要登录");
+            return PORTAL_NEED_LOGIN;
+        }
+    }
+
     /* 兜底：走域名“触发门户跳转”拿参数（DNS 可用时才快，排在 IP 直连之后） */
     if (trigger_portal_redirect(&fresh) && fresh.wlan_user_ip[0] != '\0') {
         if (out) {

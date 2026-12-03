@@ -898,26 +898,40 @@ static portMUX_TYPE s_ui_lock = portMUX_INITIALIZER_UNLOCKED;  /* set_ui 写 / d
 
 void esl_ble_set_ui(uint8_t layout, uint8_t opts, const char *text)
 {
-    portENTER_CRITICAL(&s_ui_lock);
-    s_layout = (layout > 1) ? 0 : layout;
-    s_opts = opts;
-    s_custom[0] = '\0';
+    /* 先在锁外按 UTF-8 边界生成一份"截断后"的文字：
+       snprintf 按字节截断会把末尾汉字切成半截，next_cp/text12_w 读到残字节
+       会越过 \0 取到栈上垃圾、显示乱码。 */
+    char nbuf[96];
+    nbuf[0] = '\0';
     if (text) {
-        /* 按 UTF-8 字符边界拷贝：snprintf 按字节截断会把末尾汉字切成半截，
-           next_cp/text12_w 读到残字节会越过 \0 取到栈上垃圾、显示乱码。 */
         size_t k = 0;
         const char *p = text;
-        while (*p && k < sizeof(s_custom) - 4) {
+        while (*p && k < sizeof(nbuf) - 4) {
             const char *before = p;
             next_cp(&p);                       /* 前进一个完整码点（非法序列按 1 字节） */
             size_t n = (size_t) (p - before);
-            if (k + n >= sizeof(s_custom)) break;
-            memcpy(s_custom + k, before, n);
+            if (k + n >= sizeof(nbuf)) break;
+            memcpy(nbuf + k, before, n);
             k += n;
         }
-        s_custom[k] = '\0';
+        nbuf[k] = '\0';
     }
+    uint8_t nl = (layout > 1) ? 0 : layout;
+
+    portENTER_CRITICAL(&s_ui_lock);
+    /* 配置在开机/联网后会被原样再下发一次：如果无脑作废缓存，
+       刚预渲染好的画面不到 1 秒就被清掉（实测 10.3s 预渲染 → 11.2s 作废），
+       预渲染永远白做，每次推送都得现画。所以只有"真的变了"才动作。 */
+    bool changed = (s_layout != nl) || (s_opts != opts) ||
+                   (strcmp(s_custom, nbuf) != 0);
+    s_layout = nl;
+    s_opts = opts;
+    memcpy(s_custom, nbuf, sizeof(s_custom));
     portEXIT_CRITICAL(&s_ui_lock);
+
+    if (!changed) {
+        return;
+    }
     /* 文字/布局变了：作废预渲染缓存，否则 push_common 可能把画着旧句子的
        缓存画面直接推上去（内容比较只在内存里，不知道配置已变）。 */
     s_img_built_ms = 0;
@@ -2358,7 +2372,9 @@ void esl_ble_note_authed(void)
     /* 缓存里画的还是未认证状态，但现在已经认证了 -> 作废，
        下次推送必须重画。只在还没画成已认证时作废一次，
        不会把预渲染缓存整体废掉。 */
-    if (!s_img_authed) {
+    if (!s_img_authed && s_img_built_ms != 0) {
+        /* 只有"有一张未认证的缓存"才需要作废。缓存为空时本来就没什么可废的，
+           否则每个探测周期（插电 15 秒）都会清一次并打一行日志，刷爆串口。 */
         s_img_built_ms = 0;
         s_last_img_valid = false;
         ESP_LOGI(TAG, "认证状态变了：作废缓存画面（下次推送会重画）");
@@ -2396,6 +2412,11 @@ esp_err_t esl_ble_prepare(bool info)
 /* 推价签前先确认网络在线：BLE 会抢 2.4G 射频，
    认证/重连的关键时刻推图很容易把 WiFi 顶掉 */
 /* 调试用：把当前墨水屏画面缓冲交出去（PLANE*2 字节，黑白两个平面） */
+bool esl_ble_cache_valid(void)
+{
+    return s_img_built_ms != 0;
+}
+
 /* 调试：查询/作废缓存画面（验证认证状态变化后的重画行为） */
 void esl_ble_cache_debug(bool reset, int *built_ms, bool *authed)
 {
@@ -2417,8 +2438,7 @@ void esl_ble_cache_debug(bool reset, int *built_ms, bool *authed)
     }
 }
 
-const uint8_t *esl_ble_image(size_t *len)
-{
+const uint8_t *esl_ble_image(size_t *len){
     if (len) {
         *len = (s_img != NULL) ? (size_t) (PLANE * 2) : 0;
     }

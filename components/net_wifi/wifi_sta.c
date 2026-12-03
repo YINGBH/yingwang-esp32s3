@@ -275,9 +275,16 @@ static void event_handler(void *arg, esp_event_base_t base,
         {
             esp_netif_dns_info_t di;
             memset(&di, 0, sizeof(di));
-            if (esp_netif_get_dns_info(s_netif, ESP_NETIF_DNS_MAIN, &di) == ESP_OK &&
-                di.ip.u_addr.ip4.addr != 0) {
-                esp_ip4addr_ntoa(&di.ip.u_addr.ip4, s_dhcp_dns, sizeof(s_dhcp_dns));
+            if (esp_netif_get_dns_info(s_netif, ESP_NETIF_DNS_MAIN, &di) == ESP_OK) {
+                /* 必须判类型：DHCPv6/RA 下发的是 IPv6 DNS，此时 ip.u_addr 是 ip6，
+                   按 ip4 读只会拿到 v6 地址的低 4 字节（垃圾但非 0），
+                   一旦被当成主 DNS 写下去，所有 getaddrinfo 都返回 202，
+                   表现就是"能连 WiFi、DNS 全挂、一直检测中"，只能重连才恢复。 */
+                if (di.ip.type == ESP_IPADDR_TYPE_V4 && di.ip.u_addr.ip4.addr != 0) {
+                    esp_ip4addr_ntoa(&di.ip.u_addr.ip4, s_dhcp_dns, sizeof(s_dhcp_dns));
+                } else {
+                    s_dhcp_dns[0] = '\0';   /* 非 IPv4：丢掉，回退用网关当 DNS */
+                }
             }
         }
         /* 重连后要把 DNS 再设一遍（只设 DNS，不动 IP：

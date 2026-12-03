@@ -154,6 +154,11 @@ static int64_t           s_boot3_ms = 0;       /* 上次按的时间 */
 static int               s_bl_level = -1;       /* 当前背光（夜间调暗用） */
 static bool               s_was_online = false;          /* 上次探测是不是在线 */
 static int64_t            s_last_ok_ms = 0;             /* 上次记认证成功的时间 */
+/* 已知"这轮再怎么探也没用"（非认证时段 / 关掉了自动登录 / 退避中）。
+   这些分支不增加 fail_streak，于是下一轮又会被 set_state(ST_PROBE) 盖成"检测中"，
+   屏幕就在"检测中"和"非认证时段"之间来回闪，看着像永远卡在检测中。
+   置上这个标记后，探测期间保留上一次的错误状态。 */
+static bool               s_hold_state = false;
 
 /* ---- 语音备忘（录音） ----------------
    板端只有 audio_rec_* 这套采集 API，没有落到 flash、也没有对应的串口命令；
@@ -5567,6 +5572,7 @@ void app_main(void)
 
         if (was_connected && !connected) {
             stats_note_drop();
+            s_hold_state = false;    /* 真掉线了：重新允许显示"检测中" */
             set_state(ST_WIFI, "掉线重连");
         }
         was_connected = connected;
@@ -5676,7 +5682,7 @@ void app_main(void)
         /* 已经在线就不要再弹"检测中"：静默探测，只有结果变了才改状态。
            否则每 15 秒屏幕闪一次，看着像一直在重连 */
         bool was_online = (s_state == ST_ONLINE);
-        if (!was_online && fail_streak == 0) {
+        if (!was_online && fail_streak == 0 && !s_hold_state) {
             set_state(ST_PROBE, wifi_sta_ip());
         }
         daily_login_check();           /* 每天一次的主动登录 */
@@ -5911,8 +5917,11 @@ void app_main(void)
                     } /* wx_ready */
                 }
             }
-            /* 只在"离线→在线"时记一次，且最少隔 60 秒：网络抖动不会刷爆计数 */
-            if (!s_was_online) {
+            /* 只在"离线→在线"时记一次，且最少隔 60 秒：网络抖动不会刷爆计数。
+               注意：下面会立刻把 s_was_online 置 true，所以"刚连上"要提前存下来，
+               否则后面判断 !s_was_online 永远为假，预渲染一次都跑不到。 */
+            bool first_online = !s_was_online;
+            if (first_online) {
                 s_was_online = true;
                 int64_t now_ms = esp_timer_get_time() / 1000;
                 if (now_ms - s_last_ok_ms > 60000) {
@@ -5925,17 +5934,28 @@ void app_main(void)
                 fail_streak = 0;
             }
             portal_client_set_my_ip(wifi_sta_ip());   /* 登录时用当前 IP */
+            s_hold_state = false;                     /* 已经在线，恢复正常状态显示 */
             set_state(ST_ONLINE, wifi_sta_ip());
             esl_ble_set_net_ready(true);      /* 允许推价签 */
             esl_ble_note_authed();        /* 墨水屏状态取最近 10 分钟的记录 */
-            /* 只在"刚连上"时预渲染一次：以前每个探测周期都渲染一遍，
-               每 15 秒刷一次，白白占 CPU、还可能反复刷新墨水屏。 */
-            if (!s_was_online) {
-                esp_err_t perr = esl_ble_prepare(true);
-                if (perr != ESP_OK) {
-                    ESP_LOGW(TAG, "预渲染失败(%s)，推送时再现场画", esp_err_to_name(perr));
-                } else {
-                    ESP_LOGI(TAG, "已预渲染墨水屏信息页（首次联网）");
+            /* 预渲染一次，省掉推送时现场画的两秒。
+               不能只在"刚连上"画：开机是 联网 → 预渲染 → 下发配置，
+               set_ui 一改（哪怕只是把同样的配置再写一遍）缓存就作废了，
+               预渲染等于白做。所以这里补一条"缓存空了就重画"，节流 60 秒，
+               既不会每 15 秒探测都重画，也不会让推送永远走现画。 */
+            {
+                static int64_t s_pre_try_ms = 0;
+                int64_t nowp = esp_timer_get_time() / 1000;
+                bool cache_empty = !esl_ble_cache_valid();
+                if (first_online || (cache_empty && nowp - s_pre_try_ms > 60000)) {
+                    s_pre_try_ms = nowp;
+                    esp_err_t perr = esl_ble_prepare(true);
+                    if (perr != ESP_OK) {
+                        ESP_LOGW(TAG, "预渲染失败(%s)，推送时再现场画", esp_err_to_name(perr));
+                    } else {
+                        ESP_LOGI(TAG, "已预渲染墨水屏信息页（%s）",
+                                 first_online ? "首次联网" : "缓存被配置改动作废后补画");
+                    }
                 }
             }
             vTaskDelay(pdMS_TO_TICKS(check_interval_s() * 1000));
@@ -5970,6 +5990,7 @@ void app_main(void)
         /* 透明桥接：认证由路由器统一完成，板子不需要登录。
            这里绝不能提交门户登录，否则可能把整条会话顶掉。 */
         if (!s_portal_auth && !s_force_auth) {
+            s_hold_state = true;      /* 下一轮别再弹"检测中"，保留这条提示 */
             set_state(ST_ERROR, "需要认证（已关闭自动登录）");
             vTaskDelay(pdMS_TO_TICKS(15000));
             continue;
@@ -5981,8 +6002,14 @@ void app_main(void)
         /* 看门狗以 s_last_ok_probe_ms 判"多久没探测成功"。
            NEED_LOGIN 也是探测成功（门户可达），必须同步刷新，
            否则持续需登录时每 3 分钟被误判为掉线、强行重连，
-           打断登录退避节奏。 */
-        s_last_ok_probe_ms = s_last_net_ok_ms;
+           打断登录退避节奏。
+           例外：DNS 连续解析失败时，"门户可达"根本说明不了链路正常
+           （实测门户把任意 HTTP 都劫持成 200，DNS 已死也判成需要登录），
+           此时刷新看门狗会让 3 分钟自动重连永远不触发，卡"检测中"一整天，
+           只能手动 RECONNECT 才恢复。所以这种情况故意不刷新。 */
+        if (s_dns_fail_n == 0) {
+            s_last_ok_probe_ms = s_last_net_ok_ms;
+        }
         if (s_net_was_down) {
             s_net_was_down = false;
             login_note_net_ok();
@@ -5990,12 +6017,14 @@ void app_main(void)
         /* 非 6:30~7:30 认证时段：不做门户登录（已在线在上面 PORTAL_ONLINE 已处理，
            不受此限）。避免非窗口时间反复认证、一直卡“检测中”；等窗口内再执行。 */
         if (!in_daily_login_window() && !s_force_auth) {
+            s_hold_state = true;
             set_state(ST_ERROR, "非认证时段");
             vTaskDelay(pdMS_TO_TICKS(check_interval_s() * 1000));
             continue;
         }
         if (login_backoff_active()) {
             /* 退避中：只显示状态，不再提交，等退避时间到 */
+            s_hold_state = true;
             set_state(ST_ERROR, "登录失败，退避中");
             vTaskDelay(pdMS_TO_TICKS(check_interval_s() * 1000));
             continue;
@@ -6022,6 +6051,7 @@ void app_main(void)
 
         if (ok) {
             fail_streak = 0;
+            s_hold_state = false;
             set_state(ST_ONLINE, wifi_sta_ip());
             time_weather_refresh();     /* 刚联网，顺手更新天气 */
             vTaskDelay(pdMS_TO_TICKS(check_interval_s() * 1000));

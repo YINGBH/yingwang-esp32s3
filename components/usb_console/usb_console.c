@@ -1232,7 +1232,9 @@ static void cli_task(void *arg)
             uint16_t n = total > 24 ? 24 : total;
             printf("@{\"ok\":true,\"n\":%u,\"total\":%u}\n", (unsigned) n, (unsigned) total);
             for (int i = 0; i < n; i++) {
-                printf("@AP ch=%d 2nd=%d rssi=%d auth=%d pair=%d grp=%d b=%d g=%d n=%d ax=%d wps=%d %s\n",
+                printf("@AP %02x:%02x:%02x:%02x:%02x:%02x ch=%d 2nd=%d rssi=%d auth=%d pair=%d grp=%d b=%d g=%d n=%d ax=%d wps=%d %s\n",
+                       aps[i].bssid[0], aps[i].bssid[1], aps[i].bssid[2],
+                       aps[i].bssid[3], aps[i].bssid[4], aps[i].bssid[5],
                        aps[i].primary, (int) aps[i].second, aps[i].rssi, (int) aps[i].authmode,
                        (int) aps[i].pairwise_cipher, (int) aps[i].group_cipher,
                        aps[i].phy_11b, aps[i].phy_11g, aps[i].phy_11n, aps[i].phy_11ax,
