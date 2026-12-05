@@ -6,6 +6,8 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "nvs.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 
 static const char *TAG = "stats";
 
@@ -15,6 +17,28 @@ static const char *TAG = "stats";
 
 static stats_day_t s_days[STATS_DAYS];
 static bool s_loaded = false;
+
+/* s_days 会被主任务(bump)、esp_timer 定时落盘、usbcli 读取并发访问，加锁防撕裂 */
+static SemaphoreHandle_t s_day_lock = NULL;
+static StaticSemaphore_t s_day_lock_buf;
+static portMUX_TYPE s_day_init_mux = portMUX_INITIALIZER_UNLOCKED;
+static void day_lock(void)
+{
+    portENTER_CRITICAL(&s_day_init_mux);
+    if (s_day_lock == NULL) {
+        s_day_lock = xSemaphoreCreateMutexStatic(&s_day_lock_buf);
+    }
+    portEXIT_CRITICAL(&s_day_init_mux);
+    if (s_day_lock) {
+        xSemaphoreTake(s_day_lock, portMAX_DELAY);
+    }
+}
+static void day_unlock(void)
+{
+    if (s_day_lock) {
+        xSemaphoreGive(s_day_lock);
+    }
+}
 /* 时间还没对时（today_key()==0）时，事件先挂在这里，
    等系统时间有效后第一次调用时补记进去。
    不这么做的话，DNS 坏掉时 NTP 拿不到时间，
@@ -82,8 +106,11 @@ static void flush_pending_if_any(void)
     if (s_pending[0] == 0 && s_pending[1] == 0 && s_pending[2] == 0) {
         return;                 /* 没有挂起就不碰槽位，避免凭空建一天的空记录 */
     }
+    day_lock();
     stats_day_t *d = slot_for_today();
-    if (flush_pending_into(d)) {
+    bool moved = flush_pending_into(d);
+    day_unlock();
+    if (moved) {
         ESP_LOGI(TAG, "补记挂起的统计（对时前发生的认证事件）");
         schedule_save();
     }
@@ -101,7 +128,9 @@ static void save(void)
     if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) {
         return;
     }
+    day_lock();
     nvs_set_blob(h, NVS_KEY, s_days, sizeof(s_days));
+    day_unlock();
     nvs_commit(h);
     nvs_close(h);
 }
@@ -157,12 +186,14 @@ static void bump(int which)
     if (!s_loaded) {
         return;
     }
+    day_lock();
     stats_day_t *d = slot_for_today();
     if (d == NULL) {
         /* 时间无效：先挂起，等对时后补记 */
         if (s_pending[which] < 0xFFFE) {
             s_pending[which]++;
         }
+        day_unlock();
         return;
     }
     flush_pending_into(d);
@@ -170,6 +201,7 @@ static void bump(int which)
     if (*p < 0xFFFF) {
         (*p)++;
     }
+    day_unlock();
     schedule_save();
 }
 
@@ -181,6 +213,9 @@ void stats_today(uint16_t *ok, uint16_t *fail, uint16_t *drop)
 {
     flush_pending_if_any();        /* 读之前先把挂起的落账 */
     uint32_t today = today_key();
+    /* 读侧也要持锁：bump()/补记在别的任务里改 ok/fail/drop，
+       不加锁可能读到跨零点切换时的半新半旧快照。 */
+    day_lock();
     stats_day_t *d = NULL;
     for (int i = 0; i < STATS_DAYS; i++) {
         if (today != 0 && s_days[i].day == today) {
@@ -188,20 +223,26 @@ void stats_today(uint16_t *ok, uint16_t *fail, uint16_t *drop)
             break;
         }
     }
-    if (ok)   *ok = d ? d->ok : 0;
-    if (fail) *fail = d ? d->fail : 0;
-    if (drop) *drop = d ? d->drop : 0;
+    uint16_t o = d ? d->ok : 0;
+    uint16_t f = d ? d->fail : 0;
+    uint16_t dr = d ? d->drop : 0;
+    day_unlock();
+    if (ok)   *ok = o;
+    if (fail) *fail = f;
+    if (drop) *drop = dr;
 }
 
 void stats_week(uint32_t *ok, uint32_t *fail, uint32_t *drop)
 {
     flush_pending_if_any();        /* 周合计也别漏掉挂起的那一次 */
     uint32_t o = 0, f = 0, dr = 0;
+    day_lock();
     for (int i = 0; i < STATS_DAYS; i++) {
         o += s_days[i].ok;
         f += s_days[i].fail;
         dr += s_days[i].drop;
     }
+    day_unlock();
     if (ok)   *ok = o;
     if (fail) *fail = f;
     if (drop) *drop = dr;
@@ -217,6 +258,7 @@ int stats_history(stats_day_t *out, int max)
         return 0;
     }
     int n = 0;
+    day_lock();      /* 整段持锁：拷出去的每行都是完整快照，不会拷到写一半的记录 */
     /* 简单插入排序：7 条数据，不值得上 qsort。
        max 可能小于 STATS_DAYS（网页只显示几天）：n 已满时若新记录更旧直接跳过，
        否则会写到 out[max] 越界。 */
@@ -238,5 +280,6 @@ int stats_history(stats_day_t *out, int max)
             n++;
         }
     }
+    day_unlock();
     return n;
 }

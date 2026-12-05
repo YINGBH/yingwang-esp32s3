@@ -1,147 +1,594 @@
-<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
-<title>YING 板子</title>
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>YING · 设备控制台</title>
 <style>
-body{font:14px system-ui;background:#0f1420;color:#dfe7f2;margin:0;padding:14px}
-input,select,button,textarea{font:inherit;padding:6px 8px;margin:3px 0;border-radius:6px;border:1px solid #345;background:#1a2333;color:#dfe7f2;box-sizing:border-box}
-button{background:#2a6;border:0;color:#fff;cursor:pointer}
-button.warn{background:#a33}button.sec{background:#345}
-fieldset{margin:10px 0;border:1px solid #345;border-radius:10px;padding:8px}
-legend{opacity:.85;padding:0 6px}
-label{display:inline-block;opacity:.85;margin-right:4px}
-.row{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;margin:6px 0}
-input,select{max-width:100%}
-canvas{background:#000;image-rendering:pixelated;border-radius:6px}
-#st{padding:8px;background:#16202f;border-radius:8px;font-size:13px;line-height:1.5}
-#am,#om{font-size:12px;opacity:.85;margin-top:4px}
-pre#logbox{max-height:260px;overflow:auto;background:#0b0f14;color:#c8d3e0;font:12px Consolas,monospace;padding:8px;border-radius:8px;white-space:pre-wrap}
-.gr{display:grid;grid-template-columns:repeat(4,1fr);gap:4px}
-.gr button{padding:6px 4px;font-size:12px}
+:root{
+  --bg:#0a0d12; --bg2:#0e131a; --surface:#121922; --surface2:#17212c;
+  --line:#22303d; --line2:#2d4050; --text:#e6edf5; --muted:#8fa1b3;
+  --accent:#5eead4; --accent2:#2dd4bf; --amber:#fbbf24; --rose:#fb7185;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  --sans:"Segoe UI",system-ui,-apple-system,sans-serif;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:
+  radial-gradient(900px 600px at 85% -10%,rgba(94,234,212,.09),transparent 60%),
+  radial-gradient(700px 500px at -10% 30%,rgba(251,191,36,.05),transparent 55%),
+  var(--bg);
+  color:var(--text);font:14px/1.55 var(--sans);min-height:100vh;overflow-x:hidden}
+.mobile-nav{display:none;gap:6px;overflow-x:auto;padding:2px 0 12px;scrollbar-width:none}
+.mobile-nav::-webkit-scrollbar{display:none}
+.mobile-nav a{flex:0 0 auto;padding:6px 10px;border:1px solid var(--line);border-radius:999px;font-size:11px;color:var(--muted);background:rgba(18,25,34,.8)}
+a{color:inherit;text-decoration:none}
+button,input,select,textarea{font:inherit;color:inherit}
+button{cursor:pointer}
+::selection{background:rgba(94,234,212,.24)}
+
+.app{display:grid;grid-template-columns:232px minmax(0,1fr);min-height:100vh}
+.rail{position:sticky;top:0;height:100vh;padding:22px 16px;border-right:1px solid var(--line);
+  background:linear-gradient(180deg,rgba(18,25,34,.92),rgba(10,13,18,.96));display:flex;flex-direction:column;gap:22px}
+.brand{display:flex;align-items:center;gap:10px;padding:2px 6px}
+.brand-mark{width:30px;height:30px;border-radius:9px;display:grid;place-items:center;
+  background:linear-gradient(135deg,var(--accent),#0891b2);color:#031314;font-weight:800;font-family:var(--mono);font-size:13px}
+.brand b{display:block;letter-spacing:.15em;font-size:12px;font-family:var(--mono)}
+.brand small{display:block;color:var(--muted);font-size:10px;letter-spacing:.12em;margin-top:2px}
+.rail nav{display:grid;gap:3px}
+.rail nav a{display:flex;align-items:center;gap:9px;padding:8px 10px;border-radius:9px;color:var(--muted);font-size:12px}
+.rail nav a:hover,.rail nav a:focus{background:rgba(255,255,255,.04);color:var(--text)}
+.rail nav i{width:5px;height:5px;border-radius:50%;background:var(--line2);display:block}
+.rail nav a:hover i{background:var(--accent)}
+.rail-foot{margin-top:auto;border-top:1px solid var(--line);padding:14px 6px 0;color:var(--muted);font-size:11px;display:grid;gap:6px}
+.rail-foot .ip{font-family:var(--mono);color:var(--text);font-size:11px;overflow:hidden;text-overflow:ellipsis}
+.live-dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--muted);margin-right:6px;vertical-align:1px}
+.live-dot.ok{background:var(--accent);box-shadow:0 0 0 4px rgba(94,234,212,.12);animation:pulse 2.4s infinite}
+.live-dot.err{background:var(--rose)}
+
+main{padding:26px clamp(16px,3vw,42px) 60px;max-width:1500px;width:100%;margin:0 auto}
+.topbar{display:flex;justify-content:space-between;align-items:flex-start;gap:18px;margin-bottom:24px}
+.eyebrow{margin:0 0 4px;color:var(--muted);font:11px/1 var(--mono);letter-spacing:.18em;text-transform:uppercase}
+h1{font-size:clamp(26px,3.2vw,40px);line-height:1.05;letter-spacing:-.045em;margin:0;font-weight:700}
+h1 em{font-style:normal;color:var(--accent)}
+.top-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:flex-end}
+.clock{font:12px var(--mono);color:var(--muted);padding:7px 10px;border:1px solid var(--line);border-radius:999px;background:rgba(18,25,34,.7)}
+.pill{font:11px/1 var(--mono);letter-spacing:.04em;padding:8px 11px;border-radius:999px;border:1px solid var(--line2);color:var(--muted);background:var(--surface)}
+.pill.ok{color:#052e2b;background:var(--accent);border-color:transparent}
+.pill.warn{color:#2a1c03;background:var(--amber);border-color:transparent}
+.pill.err{color:#2b0b12;background:var(--rose);border-color:transparent}
+
+.grid{display:grid;gap:14px}
+.kpis{grid-template-columns:repeat(4,minmax(0,1fr));margin-bottom:14px}
+.card{background:linear-gradient(180deg,rgba(23,33,44,.76),rgba(18,25,34,.92));border:1px solid var(--line);
+  border-radius:18px;box-shadow:0 18px 36px -24px rgba(0,0,0,.8);position:relative;overflow:hidden}
+.card::before{content:"";position:absolute;inset:0;border-radius:inherit;pointer-events:none;
+  background:linear-gradient(180deg,rgba(255,255,255,.045),transparent 28%)}
+.kpi{padding:16px 16px 14px;min-height:132px;display:flex;flex-direction:column;justify-content:space-between}
+.kpi-top{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.kpi-label{color:var(--muted);font:10px/1 var(--mono);letter-spacing:.12em;text-transform:uppercase}
+.kpi-value{font:600 clamp(25px,3vw,34px)/1 var(--mono);letter-spacing:-.06em;margin-top:8px}
+.kpi-value small{font-size:12px;color:var(--muted);letter-spacing:0;margin-left:3px}
+.kpi-sub{color:var(--muted);font-size:11px;margin-top:7px;min-height:16px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ring{--p:0;width:42px;height:42px;border-radius:50%;background:conic-gradient(var(--accent) calc(var(--p)*1%),var(--line) 0);
+  display:grid;place-items:center;flex:0 0 auto}
+.ring::after{content:"";width:32px;height:32px;border-radius:50%;background:var(--surface)}
+.bars{display:flex;align-items:flex-end;gap:3px;height:28px}
+.bars span{width:5px;border-radius:2px;background:var(--line2);height:calc(6px + var(--i)*4px)}
+.bars span.on{background:var(--accent)}
+.bars span.warn{background:var(--amber)}
+.meter{height:5px;border-radius:99px;background:var(--line);overflow:hidden;margin-top:10px}
+.meter i{display:block;height:100%;width:0%;background:var(--accent);border-radius:inherit;transition:width .5s ease}
+.batt-ring{width:42px;height:42px;border-radius:50%;display:grid;place-items:center;border:2px solid var(--line2);font:10px var(--mono);color:var(--muted)}
+.batt-ring.charging{border-color:var(--accent);color:var(--accent)}
+
+.charts{grid-template-columns:1.35fr 1fr;margin-bottom:14px}
+.chart-card{padding:14px 16px 10px;min-height:190px;display:flex;flex-direction:column}
+.chart-head{display:flex;justify-content:space-between;align-items:baseline;gap:10px;margin-bottom:6px}
+.chart-title{font:11px var(--mono);letter-spacing:.08em;color:var(--muted);text-transform:uppercase}
+.chart-now{font:600 13px var(--mono);color:var(--text)}
+.chart-now b{color:var(--accent)}
+canvas{width:100%;height:112px;display:block;flex:1;min-height:88px}
+.chart-foot{display:flex;justify-content:space-between;color:var(--muted);font:10px var(--mono);margin-top:4px}
+
+.dash{grid-template-columns:minmax(0,1.3fr) minmax(280px,.7fr);align-items:start}
+.stack{display:grid;gap:14px}
+.section{padding:16px 16px 14px}
+.section-head{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px;min-width:0}
+.section-head h2{font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted);font-family:var(--mono);margin:0;font-weight:500;min-width:0}
+.section-head .hint{font-size:11px;color:var(--muted);min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fieldset{display:grid;gap:10px}
+.field{display:grid;gap:5px}
+.field label,.field .label{font-size:11px;color:var(--muted)}
+.field input,.field select,.field textarea{width:100%;margin:0;padding:8px 9px;border-radius:9px;border:1px solid var(--line2);background:#0d141c;color:var(--text);outline:none}
+.field input:focus,.field select:focus,.field textarea:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(94,234,212,.1)}
+.field input[type=range]{padding:0;height:26px;accent-color:var(--accent)}
+.field input[type=checkbox]{width:auto;accent-color:var(--accent)}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.three{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px}
+.inline{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:2px}
+button{border:1px solid var(--line2);background:var(--surface2);border-radius:9px;padding:8px 11px;color:var(--text);transition:transform .15s ease,background .2s ease,border-color .2s}
+button:hover{background:#1e2b38;border-color:#3a5368}
+button:active{transform:translateY(1px) scale(.99)}
+button.primary{background:var(--accent);border-color:transparent;color:#04211f;font-weight:700}
+button.primary:hover{background:#7ff3df}
+button.warn{background:rgba(251,113,133,.12);border-color:rgba(251,113,133,.4);color:#fecdd3}
+button.sec{background:transparent;color:var(--muted)}
+button.sm{padding:6px 9px;font-size:12px}
+.note{font-size:11px;color:var(--muted);margin-top:4px}
+.status-line{display:flex;align-items:center;gap:8px;font-size:11px;color:var(--muted);font-family:var(--mono)}
+.status-line b{color:var(--text);font-weight:500}
+.weather{display:grid;grid-template-columns:auto 1fr;gap:14px;align-items:center;padding:6px 0}
+.weather-icon{width:52px;height:52px;border-radius:14px;background:radial-gradient(circle at 35% 30%,rgba(251,191,36,.25),rgba(94,234,212,.08));display:grid;place-items:center;font:700 18px var(--mono);color:var(--amber)}
+.weather h3{margin:0;font-size:22px;font-family:var(--mono);letter-spacing:-.03em}
+.weather p{margin:2px 0 0;color:var(--muted);font-size:11px}
+.preview{display:grid;gap:10px}
+.preview canvas{height:220px;background:#000;border-radius:12px;border:1px solid var(--line);image-rendering:pixelated;width:100%;max-width:240px;margin:0 auto}
+.logbox{max-height:230px;overflow:auto;background:#080c10;border:1px solid var(--line);border-radius:10px;color:#a9bdcd;
+  font:11px/1.5 var(--mono);padding:10px;white-space:pre-wrap;word-break:break-word}
+details.section summary{list-style:none;cursor:pointer}
+details.section summary::-webkit-details-marker{display:none}
+details.section summary .section-head{margin:0}
+details.section[open] summary .chev{transform:rotate(90deg)}
+.chev{display:inline-block;color:var(--muted);transition:transform .2s}
+.gridnav{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
+.gridnav button{padding:8px 4px;font-size:11px}
+.toast{position:fixed;right:20px;bottom:20px;z-index:20;background:#0d141c;border:1px solid var(--line2);border-left:3px solid var(--accent);
+  color:var(--text);padding:10px 12px;border-radius:10px;font-size:12px;box-shadow:0 16px 40px rgba(0,0,0,.5);opacity:0;transform:translateY(8px);pointer-events:none;transition:.25s}
+.toast.show{opacity:1;transform:none}
+.toast.err{border-left-color:var(--rose)}
+
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.45}}
+@media(max-width:1060px){
+  .app{grid-template-columns:1fr}
+  .rail{position:relative;height:auto;display:none}
+  .mobile-nav{display:flex}
+  .kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .charts{grid-template-columns:1fr}
+  .dash{grid-template-columns:1fr}
+}
+@media(max-width:560px){
+  main{padding:18px 12px 40px}
+  .topbar{display:grid;gap:10px}
+  .top-actions{justify-content:flex-start}
+  .kpis{grid-template-columns:1fr 1fr}
+  .kpi{min-height:118px;padding:13px}
+  .two,.three{grid-template-columns:1fr}
+  .gridnav{grid-template-columns:repeat(2,1fr)}
+  h1{font-size:28px}
+}
 </style>
+</head>
+<body>
+<div class="app">
+  <aside class="rail" aria-label="侧边导航">
+    <div class="brand">
+      <div class="brand-mark">Y</div>
+      <div><b>YING</b><small>CONTROL DECK</small></div>
+    </div>
+    <nav>
+      <a href="#overview"><i></i>概览</a>
+      <a href="#telemetry"><i></i>数据趋势</a>
+      <a href="#network"><i></i>网络与账号</a>
+      <a href="#display"><i></i>屏幕与主题</a>
+      <a href="#extras"><i></i>价签 / 闹钟</a>
+      <a href="#perf"><i></i>性能 / 日志</a>
+    </nav>
+    <div class="rail-foot">
+      <div><span id="rail-dot" class="live-dot"></span><span id="rail-state">连接中</span></div>
+      <div class="ip" id="rail-ip">--</div>
+      <div id="rail-ver">v--</div>
+    </div>
+  </aside>
 
-<h2>YING 板子 · 在线控制</h2>
-<div id=st>连接中…</div>
+  <main>
+    <header class="topbar">
+      <div>
+        <p class="eyebrow">ESP32-S3 / NODE 01 / 实时控制</p>
+        <h1>设备<em>控制台</em></h1>
+      </div>
+      <div class="top-actions">
+        <span class="clock" id="clock">--:--:--</span>
+        <span class="pill" id="state-pill">连接中</span>
+        <button class="primary sm" onclick="st(true)">刷新</button>
+      </div>
+    </header>
+    <nav class="mobile-nav" aria-label="移动端导航">
+      <a href="#overview">概览</a><a href="#telemetry">趋势</a><a href="#network">网络</a><a href="#display">屏幕</a><a href="#extras">扩展</a><a href="#perf">性能</a>
+    </nav>
 
-<fieldset><legend>网络 / 账号 / 备用 WiFi</legend>
-<div class=row><label>WiFi</label><input id=ssid></div>
-<div class=row><label>WiFi 密码</label><input id=wifi_pass type=password placeholder="不改请留空"></div>
-<div class=row><label>宽带账号</label><input id=user></div>
-<div class=row><label>宽带密码</label><input id=portal_pass type=password placeholder="不改请留空"></div>
-<div class=row><label>城市</label><input id=city><label style="width:auto;margin-left:8px">静态IP</label><input id=static_ip placeholder="空=DHCP" style="width:150px"></div>
-<div class=row><label>备用WiFi2</label><input id=wifi2 placeholder="SSID,密码"></div>
-<div class=row><label>备用WiFi3</label><input id=wifi3 placeholder="SSID,密码"></div>
-<div class=row><label>纬度</label><input id=lat style="width:110px"><label style="width:auto;margin-left:8px">经度</label><input id=lon style="width:110px"></div>
-<button onclick=save()>保存网络</button></fieldset>
+    <section id="overview" class="grid kpis" aria-label="关键指标">
+      <article class="card kpi">
+        <div class="kpi-top"><span class="kpi-label">LINK / 信号</span><div class="bars" id="rssi-bars"><span style="--i:0"></span><span style="--i:1"></span><span style="--i:2"></span><span style="--i:3"></span><span style="--i:4"></span></div></div>
+        <div><div class="kpi-value" id="kpi-rssi">--<small>dBm</small></div><div class="kpi-sub" id="kpi-ssid">等待连接</div></div>
+      </article>
+      <article class="card kpi">
+        <div class="kpi-top"><span class="kpi-label">MEMORY / 内部堆</span><div class="ring" id="heap-ring"><span></span></div></div>
+        <div><div class="kpi-value" id="kpi-heap">--<small>KB</small></div><div class="kpi-sub" id="kpi-heap-sub">空闲内存</div></div>
+      </article>
+      <article class="card kpi">
+        <div class="kpi-top"><span class="kpi-label">UPTIME / 运行</span><span class="status-line" id="kpi-boot">B--</span></div>
+        <div><div class="kpi-value" id="kpi-up">--<small>h</small></div><div class="kpi-sub" id="kpi-abn">异常 0</div></div>
+      </article>
+      <article class="card kpi">
+        <div class="kpi-top"><span class="kpi-label">POWER / 电量</span><div class="batt-ring" id="batt-ring">--</div></div>
+        <div><div class="kpi-value" id="kpi-batt">--<small>%</small></div><div class="kpi-sub" id="kpi-charge">电池供电</div></div>
+      </article>
+    </section>
 
-<fieldset><legend>界面 / 亮度 / 省电</legend>
-<div class=row><label>亮度</label><input id=brightness type=range min=0 max=100 style="width:68%"><span id=bv></span></div>
-<div class=row><label>旋转</label><select id=rot><option value=0>0°</option><option value=90>90°</option><option value=180>180°</option><option value=270>270°</option></select>
-<label style="width:auto;margin-left:8px">熄屏(分)</label><input id=screen_off type=number min=0 max=60 style="width:80px"></div>
-<div class=row><label>充电熄屏</label><select id=charge_off><option value=0>关</option><option value=1>开</option></select>
-<label style="width:auto;margin-left:8px">熄屏亮度</label><input id=off_bright type=number min=0 max=100 style="width:80px"></div>
-<div class=row><label>夜间省电</label><select id=night_lite><option value=0>关</option><option value=1>开</option></select>
-<label style="width:auto;margin-left:8px">每日一句</label><select id=daily_hito><option value=0>关</option><option value=1>开</option></select></div>
-<button onclick=save()>保存界面</button></fieldset>
+    <section id="telemetry" class="grid charts" aria-label="数据趋势">
+      <article class="card chart-card">
+        <div class="chart-head"><span class="chart-title">Link quality / RSSI</span><span class="chart-now"><b id="rssi-now">--</b> dBm</span></div>
+        <canvas id="rssi-chart" aria-label="RSSI 趋势图"></canvas>
+        <div class="chart-foot"><span>60 samples</span><span id="rssi-range">-90 / -30 dBm</span></div>
+      </article>
+      <article class="card chart-card">
+        <div class="chart-head"><span class="chart-title">Heap / 内部 RAM</span><span class="chart-now"><b id="heap-now">--</b> KB</span></div>
+        <canvas id="heap-chart" aria-label="堆内存趋势图"></canvas>
+        <div class="chart-foot"><span>60 samples</span><span id="heap-range">0 / 96 KB</span></div>
+      </article>
+    </section>
 
-<fieldset><legend>主题 / 装饰</legend>
-<div class=row><label>主题</label><select id=theme><option value=-1>自定义</option><option value=0>主题0</option><option value=1>主题1</option><option value=2>主题2</option><option value=3>主题3</option><option value=4>主题4</option><option value=5>主题5</option><option value=6>主题6</option><option value=7>主题7</option><option value=8>主题8</option><option value=9>主题9</option></select>
-<label style="width:auto;margin-left:8px">背景色</label><input id=theme_bg style="width:90px" placeholder="#0000">
-<label style="width:auto;margin-left:8px">强调色</label><input id=theme_accent style="width:90px" placeholder="#0000"></div>
-<div class=row><label>自动主题</label><select id=theme_auto><option value=0>关</option><option value=1>开</option></select>
-<label style="width:auto;margin-left:8px">日间</label><input id=theme_day type=number style="width:70px">
-<label style="width:auto;margin-left:8px">夜间</label><input id=theme_night type=number style="width:70px"></div>
-<div class=row><label>边框</label><input id=deco_border type=number min=0 max=9 style="width:70px">
-<label style="width:auto;margin-left:8px">图标</label><input id=deco_icon type=number min=0 max=9 style="width:70px">
-<label style="width:auto;margin-left:8px">背景轮换</label><input id=bg_rotate type=number style="width:70px"></div>
-<div class=row><label>角标文字</label><input id=deco_tag style="width:60%"></div>
-<button onclick=save()>保存主题</button></fieldset>
+    <div id="status-card" class="card section" style="margin-bottom:14px">
+      <div class="section-head"><h2>STATUS / 当前状态</h2><span class="hint" id="status-time">--</span></div>
+      <div class="status-line"><span id="status-dot" class="live-dot"></span><b id="status-text">连接中…</b><span id="status-ip">--</span></div>
+      <div class="weather" style="margin-top:10px">
+        <div class="weather-icon" id="wx-icon">W</div>
+        <div><h3 id="wx-temp">--°</h3><p id="wx-desc">天气数据等待中</p></div>
+      </div>
+    </div>
 
-<fieldset><legend>闹钟（HH:MM,位掩码,启用）</legend>
-<div class=row><label>闹钟1</label><input id=alarm1 placeholder="07:30,127,1"></div>
-<div class=row><label>闹钟2</label><input id=alarm2 placeholder="07:30,127,0"></div>
-<div class=row><label>闹钟3</label><input id=alarm3 placeholder="07:30,127,0"></div>
-<div class=row><label>闹钟4</label><input id=alarm4 placeholder="07:30,127,0"></div>
-<button onclick=save()>保存闹钟</button></fieldset>
+    <div class="grid dash">
+      <div class="stack">
+        <section id="network" class="card section">
+          <div class="section-head"><h2>NETWORK / 网络与账号</h2><span class="hint">修改后点保存</span></div>
+          <div class="fieldset">
+            <div class="two">
+              <div class="field"><label for="ssid">WiFi SSID</label><input id="ssid" autocomplete="off"></div>
+              <div class="field"><label for="wifi_pass">WiFi 密码</label><input id="wifi_pass" type="password" placeholder="不改请留空" autocomplete="new-password"></div>
+            </div>
+            <div class="two">
+              <div class="field"><label for="user">宽带账号</label><input id="user" autocomplete="off"></div>
+              <div class="field"><label for="portal_pass">宽带密码</label><input id="portal_pass" type="password" placeholder="不改请留空" autocomplete="new-password"></div>
+            </div>
+            <div class="three">
+              <div class="field"><label for="city">城市</label><input id="city"></div>
+              <div class="field"><label for="static_ip">静态 IP</label><input id="static_ip" placeholder="空 = DHCP"></div>
+              <div class="field"><label for="rot">屏幕旋转</label><select id="rot"><option value="0">0°</option><option value="90">90°</option><option value="180">180°</option><option value="270">270°</option></select></div>
+            </div>
+            <div class="two">
+              <div class="field"><label for="wifi2">备用 WiFi 2</label><input id="wifi2" placeholder="SSID,密码"></div>
+              <div class="field"><label for="wifi3">备用 WiFi 3</label><input id="wifi3" placeholder="SSID,密码"></div>
+            </div>
+            <div class="two">
+              <div class="field"><label for="lat">纬度</label><input id="lat"></div>
+              <div class="field"><label for="lon">经度</label><input id="lon"></div>
+            </div>
+            <div class="actions"><button class="primary" onclick="save()">保存网络</button></div>
+          </div>
+        </section>
 
-<fieldset><legend>墨水屏（价签）</legend>
-<div class=row><label>布局</label><select id=esl_layout><option value=0>标准（日历+天气）</option><option value=1>大字时间</option></select>
-<label style="width:auto;margin-left:10px">局部刷新</label><input id=esl_partial type=checkbox style="width:auto"></div>
-<div class=row><label>显示项</label><label style="width:auto"><input type=checkbox id=o0 style="width:auto"> 日历</label> <label style="width:auto"><input type=checkbox id=o1 style="width:auto"> 天气</label> <label style="width:auto"><input type=checkbox id=o2 style="width:auto"> 日出日落</label> <label style="width:auto"><input type=checkbox id=o3 style="width:auto"> 品牌版本</label></div>
-<div class=row><label>自定义文字</label><input id=esl_text style="width:60%"></div>
-<button onclick=save()>保存墨水屏设置</button> <button class=sec onclick=cmd('ESL')>立即推价签</button> <button class=sec onclick=cmd('ESLTEST')>推测试卡</button></fieldset>
+        <section id="display" class="card section">
+          <div class="section-head"><h2>DISPLAY / 屏幕与省电</h2><span class="hint">即时生效</span></div>
+          <div class="fieldset">
+            <div class="field"><label for="brightness">亮度 <span id="bv">80</span></label><input id="brightness" type="range" min="0" max="100"></div>
+            <div class="two">
+              <div class="field"><label for="screen_off">熄屏时间（分钟）</label><input id="screen_off" type="number" min="0" max="60"></div>
+              <div class="field"><label for="off_bright">熄屏亮度</label><input id="off_bright" type="number" min="0" max="100"></div>
+            </div>
+            <div class="two">
+              <div class="field"><label for="charge_off">充电时熄屏</label><select id="charge_off"><option value="0">关</option><option value="1">开</option></select></div>
+              <div class="field"><label for="night_lite">夜间省电</label><select id="night_lite"><option value="0">关</option><option value="1">开</option></select></div>
+            </div>
+            <div class="field"><label for="daily_hito">每日一句</label><select id="daily_hito"><option value="0">关</option><option value="1">开</option></select></div>
+            <div class="actions"><button class="primary" onclick="save()">保存界面</button></div>
+          </div>
+        </section>
 
-<fieldset><legend>页面导航</legend>
-<div class=gr>
-<button onclick=cmd('PAGE 2')>时钟</button><button onclick=cmd('PAGE 0')>状态</button><button onclick=cmd('PAGE 1')>信息</button><button onclick=cmd('PAGE 3')>日历</button>
-<button onclick=cmd('PAGE 12')>天气</button><button onclick=cmd('PAGE 14')>网页</button><button onclick=cmd('PAGE 13')>二维码</button><button onclick=cmd('PAGE 5')>系统</button>
-</div></fieldset>
+        <details id="extras" class="card section" open>
+          <summary><div class="section-head"><h2>EXTRAS / 主题 · 闹钟 · 价签</h2><span class="chev">›</span></div></summary>
+          <div class="fieldset" style="margin-top:12px">
+            <div class="three">
+              <div class="field"><label for="theme">主题</label><select id="theme"><option value="-1">自定义</option><option value="0">主题 0</option><option value="1">主题 1</option><option value="2">主题 2</option><option value="3">主题 3</option><option value="4">主题 4</option><option value="5">主题 5</option><option value="6">主题 6</option><option value="7">主题 7</option><option value="8">主题 8</option><option value="9">主题 9</option></select></div>
+              <div class="field"><label for="theme_bg">背景色</label><input id="theme_bg" placeholder="#0000"></div>
+              <div class="field"><label for="theme_accent">强调色</label><input id="theme_accent" placeholder="#0000"></div>
+            </div>
+            <div class="three">
+              <div class="field"><label for="theme_auto">自动主题</label><select id="theme_auto"><option value="0">关</option><option value="1">开</option></select></div>
+              <div class="field"><label for="theme_day">日间主题</label><input id="theme_day" type="number"></div>
+              <div class="field"><label for="theme_night">夜间主题</label><input id="theme_night" type="number"></div>
+            </div>
+            <div class="three">
+              <div class="field"><label for="deco_border">边框</label><input id="deco_border" type="number" min="0" max="9"></div>
+              <div class="field"><label for="deco_icon">图标</label><input id="deco_icon" type="number" min="0" max="9"></div>
+              <div class="field"><label for="bg_rotate">背景轮换</label><input id="bg_rotate" type="number"></div>
+            </div>
+            <div class="field"><label for="deco_tag">角标文字</label><input id="deco_tag"></div>
+            <div class="actions"><button class="primary" onclick="save()">保存主题</button></div>
+          </div>
 
-<fieldset><legend>截屏</legend><button onclick=shot()>抓当前画面</button><label style="width:auto;margin-left:12px"><input type=checkbox id=live style="width:auto" onchange=liveToggle()> 实时画面(1s)</label>
-<canvas id=cv width=240 height=240 style="width:240px;height:240px"></canvas></fieldset>
+          <div class="fieldset" style="margin-top:16px">
+            <div class="two">
+              <div class="field"><label for="alarm1">闹钟 1</label><input id="alarm1" placeholder="07:30,127,1"></div>
+              <div class="field"><label for="alarm2">闹钟 2</label><input id="alarm2" placeholder="07:30,127,0"></div>
+            </div>
+            <div class="two">
+              <div class="field"><label for="alarm3">闹钟 3</label><input id="alarm3" placeholder="07:30,127,0"></div>
+              <div class="field"><label for="alarm4">闹钟 4</label><input id="alarm4" placeholder="07:30,127,0"></div>
+            </div>
+            <div class="actions"><button class="primary" onclick="save()">保存闹钟</button></div>
+          </div>
 
-<fieldset><legend>OTA 升级</legend><input type=file id=f accept=.bin><button onclick=ota()>上传升级</button><div id=om></div></fieldset>
+          <div class="fieldset" style="margin-top:16px">
+            <div class="two">
+              <div class="field"><label for="esl_layout">价签布局</label><select id="esl_layout"><option value="0">标准（日历 + 天气）</option><option value="1">大字时间</option></select></div>
+              <div class="field"><label for="esl_text">自定义文字</label><input id="esl_text"></div>
+            </div>
+            <div class="inline">
+              <label class="label"><input type="checkbox" id="esl_partial"> 局部刷新</label>
+              <label class="label"><input type="checkbox" id="o0"> 日历</label>
+              <label class="label"><input type="checkbox" id="o1"> 天气</label>
+              <label class="label"><input type="checkbox" id="o2"> 日出日落</label>
+              <label class="label"><input type="checkbox" id="o3"> 品牌版本</label>
+            </div>
+            <div class="actions"><button class="primary" onclick="save()">保存设置</button><button class="sec" onclick="cmd('ESL')">立即推价签</button><button class="sec" onclick="cmd('ESLTEST')">推测试卡</button></div>
+          </div>
+        </details>
+      </div>
 
-<fieldset><legend>遥控 / 日志</legend>
-<button onclick=cmd('KEY 0')>BOOT</button><button onclick=cmd('KEY 1')>UP</button><button onclick=cmd('KEY 2')>DOWN</button>
-<button class=sec onclick=cmd('WXREFRESH')>刷天气</button><button class=warn onclick=rb()>重启</button><br>
-<button onclick=lg()>拉日志</button><pre id=logbox></pre></fieldset>
+      <div class="stack">
+        <section id="perf" class="card section">
+          <div class="section-head"><h2>PERFORMANCE / 性能</h2><span class="hint" id="perf-time">--</span></div>
 
-<fieldset><legend>高级（直接 POST JSON 到 /api/set）</legend>
-<textarea id=adv rows=3 style="width:96%;font:12px monospace" placeholder='{"theme":3,"deco_border":2,"esl_text":"加油"}'></textarea>
-<button onclick=saveAdv()>提交 JSON</button><div id=am></div></fieldset>
+          <div class="grid kpis" style="margin-bottom:12px">
+            <article class="card kpi">
+              <div class="kpi-top"><span class="kpi-label">MCU / 负载</span></div>
+              <div><div class="kpi-value" id="perf-mcu">--<small>%</small></div><div class="kpi-sub" id="perf-chip">ESP32-S3</div></div>
+            </article>
+            <article class="card kpi">
+              <div class="kpi-top"><span class="kpi-label">HEAP / 内部</span></div>
+              <div><div class="kpi-value" id="perf-heap">--<small>KB</small></div><div class="kpi-sub" id="perf-min">历史最低 --</div></div>
+            </article>
+            <article class="card kpi">
+              <div class="kpi-top"><span class="kpi-label">BLOCK / 最大块</span></div>
+              <div><div class="kpi-value" id="perf-block">--<small>KB</small></div><div class="kpi-sub" id="perf-psram">PSRAM --</div></div>
+            </article>
+            <article class="card kpi">
+              <div class="kpi-top"><span class="kpi-label">WIFI / 信号</span><div class="bars" id="perf-rssi-bars"><span></span><span></span><span></span><span></span><span></span></div></div>
+              <div><div class="kpi-value" id="perf-rssi">--<small>dBm</small></div><div class="kpi-sub" id="perf-wifi-sub">未连接</div></div>
+            </article>
+          </div>
+
+          <div class="grid charts">
+            <article class="chart-card">
+              <div class="chart-head"><span class="chart-title">Heap / 内部 RAM</span><span class="chart-now"><b id="perf-heap-now">--</b> KB</span></div>
+              <canvas id="perf-heap-chart" aria-label="性能页堆内存趋势"></canvas>
+              <div class="chart-foot"><span>实时采样</span><span id="perf-heap-range">0 / 128 KB</span></div>
+            </article>
+            <article class="chart-card">
+              <div class="chart-head"><span class="chart-title">WiFi / RSSI</span><span class="chart-now"><b id="perf-rssi-now">--</b> dBm</span></div>
+              <canvas id="perf-rssi-chart" aria-label="性能页 WiFi 信号趋势"></canvas>
+              <div class="chart-foot"><span>实时采样</span><span>-90 / -30 dBm</span></div>
+            </article>
+          </div>
+
+          <div style="margin-top:12px">
+            <div class="section-head"><h2>STORAGE / 储存</h2><span class="hint">Flash · 分区 · NVS</span></div>
+            <div id="perf-storage" style="display:grid;gap:8px;margin-top:8px;font-size:12px;color:var(--muted)"></div>
+          </div>
+
+          <div style="margin-top:14px">
+            <div class="section-head"><h2>TASKS / MCU 任务</h2><span class="hint">CPU 占用 · 栈余量</span></div>
+            <div id="perf-tasks" style="margin-top:8px;font-family:var(--mono);font-size:11px;color:var(--muted)"></div>
+          </div>
+        </section>
+
+        <section class="card section">
+          <div class="section-head"><h2>REMOTE / 遥控</h2></div>
+          <div class="actions">
+            <button onclick="cmd('KEY 0')">BOOT</button><button onclick="cmd('KEY 1')">UP</button><button onclick="cmd('KEY 2')">DOWN</button>
+            <button class="sec" onclick="cmd('WXREFRESH')">刷天气</button>
+            <button class="warn" onclick="rb()">重启</button>
+          </div>
+        </section>
+
+        <section class="card section">
+          <div class="section-head"><h2>LOG / 运行日志</h2><button class="sec sm" onclick="lg()">拉取</button></div>
+          <pre id="logbox" class="logbox">点击“拉取”读取最新日志。</pre>
+        </section>
+
+        <section class="card section">
+          <div class="section-head"><h2>ADVANCED / JSON</h2></div>
+          <div class="fieldset">
+            <textarea id="adv" rows="4" placeholder='{"theme":3,"deco_border":2,"esl_text":"加油"}'></textarea>
+            <div class="actions"><button class="sec" onclick="saveAdv()">提交 JSON</button></div>
+            <div id="am" class="note"></div>
+          </div>
+        </section>
+      </div>
+    </div>
+  </main>
+</div>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
 
 <script>
 const $=id=>document.getElementById(id);
 const pad=n=>String(n).padStart(2,'0');
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
 let cfg={};
 const FILL=['ssid','user','city','static_ip','wifi2','wifi3','lat','lon','brightness','rot','screen_off','charge_off','off_bright','theme','theme_bg','theme_accent','theme_auto','theme_day','theme_night','deco_border','deco_icon','deco_tag','bg_rotate','night_lite','daily_hito','esl_layout','esl_text'];
-const PW=['wifi_pass','portal_pass'];           // 密码：留空则不改
-/* 课表已移除 */
+const PW=['wifi_pass','portal_pass'];
+const hist={rssi:[],heap:[]};
+const MAX=60;
 
+function toast(msg,err=false){
+  const t=$('toast');t.textContent=msg;t.classList.toggle('err',!!err);t.classList.add('show');
+  clearTimeout(toast.t);toast.t=setTimeout(()=>t.classList.remove('show'),2600);
+}
+function stateClass(s){
+  if(/在线|认证|成功/.test(s||''))return 'ok';
+  if(/失败|错误|未连接|断开|不可达/.test(s||''))return 'err';
+  return 'warn';
+}
+function fmtUp(sec){
+  sec=Math.max(0,sec|0);
+  if(sec<3600)return `${Math.floor(sec/60)}<small>m</small>`;
+  return `${Math.floor(sec/3600)}<small>h</small> ${pad(Math.floor(sec%3600/60))}<small>m</small>`;
+}
+function setRing(el,pct,color){
+  pct=clamp(pct,0,100);
+  el.style.setProperty('--p',pct.toFixed(1));
+  if(color)el.style.background=`conic-gradient(${color} calc(var(--p)*1%),var(--line) 0)`;
+}
+function drawChart(cv,data,opts){
+  const dpr=window.devicePixelRatio||1;
+  const w=Math.max(120,cv.clientWidth||120),h=Math.max(80,cv.clientHeight||110);
+  cv.width=Math.round(w*dpr);cv.height=Math.round(h*dpr);
+  const ctx=cv.getContext('2d');ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,w,h);
+  const padL=4,padR=4,padT=8,padB=4;
+  const min=opts.min,max=opts.max,span=Math.max(1,max-min);
+  ctx.strokeStyle='rgba(143,161,179,.13)';ctx.lineWidth=1;
+  for(let i=0;i<=3;i++){const y=padT+(h-padT-padB)*i/3;ctx.beginPath();ctx.moveTo(padL,y);ctx.lineTo(w-padR,y);ctx.stroke();}
+  if(data.length<2)return;
+  const pts=data.map((v,i)=>({x:padL+(w-padL-padR)*i/Math.max(1,data.length-1),y:padT+(h-padT-padB)*(1-clamp((v-min)/span,0,1))}));
+  const grad=ctx.createLinearGradient(0,padT,0,h-padB);
+  grad.addColorStop(0,opts.fill||'rgba(94,234,212,.22)');grad.addColorStop(1,'rgba(94,234,212,0)');
+  ctx.beginPath();ctx.moveTo(pts[0].x,h-padB);
+  pts.forEach(p=>ctx.lineTo(p.x,p.y));ctx.lineTo(pts[pts.length-1].x,h-padB);ctx.closePath();ctx.fillStyle=grad;ctx.fill();
+  ctx.beginPath();pts.forEach((p,i)=>i?ctx.lineTo(p.x,p.y):ctx.moveTo(p.x,p.y));
+  ctx.strokeStyle=opts.color||'#5eead4';ctx.lineWidth=1.8;ctx.lineJoin='round';ctx.lineCap='round';ctx.stroke();
+  const last=pts[pts.length-1];ctx.beginPath();ctx.arc(last.x,last.y,2.8,0,Math.PI*2);ctx.fillStyle=opts.color||'#5eead4';ctx.fill();
+}
+function updateBars(rssi){
+  const bars=[...document.querySelectorAll('#rssi-bars span')];
+  let n=0;if(rssi<=-80)n=1;else if(rssi<=-70)n=2;else if(rssi<=-60)n=3;else if(rssi<=-50)n=4;else if(rssi<0)n=5;
+  bars.forEach((b,i)=>{b.className='';if(i<n)b.classList.add(rssi<-70?'warn':'on')});
+}
+function updateState(j){
+  const s=j.state||'未知',cls=stateClass(s),pill=$('state-pill');
+  pill.textContent=s;pill.className='pill '+cls;
+  $('status-text').textContent=s;
+  $('status-dot').className='live-dot '+cls;
+  $('rail-dot').className='live-dot '+cls;
+  $('rail-state').textContent=s;
+  $('rail-ip').textContent=j.ip||'未联网';
+  $('rail-ver').textContent='v'+(j.version||'--');
+  $('status-ip').textContent=j.ip?('· '+j.ip+' · '+j.ssid):'';
+  $('status-time').textContent=j.time||'--';
+  $('clock').textContent=(j.time||'--').slice(-8);
+  $('kpi-ssid').textContent=j.ssid||'未连接';
+  $('kpi-rssi').innerHTML=(j.rssi?j.rssi:'--')+'<small>dBm</small>';
+  $('rssi-now').textContent=j.rssi||'--';updateBars(j.rssi||0);
+  const hk=(j.heap||0)/1024;
+  $('kpi-heap').innerHTML=hk.toFixed(0)+'<small>KB</small>';
+  $('heap-now').textContent=hk.toFixed(0);
+  $('kpi-heap-sub').textContent='空闲内存 · 高压保护阈值 16KB';
+  setRing($('heap-ring'),clamp(hk/232*100,0,100),hk<40?'#fb7185':hk<60?'#fbbf24':'#5eead4');
+  $('kpi-up').innerHTML=fmtUp(j.uptime||0);
+  $('kpi-boot').textContent='B'+(j.boots??'--');
+  $('kpi-abn').textContent='异常 '+(j.abn??0)+(j.abn_reason?(' · '+j.abn_reason):'');
+  const b=j.batt;const batt=(b===undefined||b===null||b<0)?null:b;
+  $('kpi-batt').innerHTML=(batt===null?'--':batt)+'<small>%</small>';
+  $('kpi-charge').textContent=j.charging?'充电中':'电池供电';
+  const br=$('batt-ring');br.textContent=batt===null?'--':batt+'%';br.className='batt-ring'+(j.charging?' charging':'');
+  const wx=j.weather||{};
+  $('wx-temp').textContent=wx.valid?(wx.temp+'°C'):'--°';
+  $('wx-desc').textContent=wx.valid?`${wx.desc||'天气'} · 湿度 ${wx.hum??'--'}%`:'天气数据等待中';
+  $('wx-icon').textContent=wx.valid?(wx.desc||'W').slice(0,1):'W';
+  $('kpi-batt').parentElement.parentElement.classList.toggle('warn',batt!==null&&batt<=15);
+  if(!Number.isFinite(j.rssi)||j.rssi===0){/* keep last chart point */}
+  else{hist.rssi.push(j.rssi);if(hist.rssi.length>MAX)hist.rssi.shift();}
+  if(Number.isFinite(j.heap)){hist.heap.push(j.heap/1024);if(hist.heap.length>MAX)hist.heap.shift();}
+  drawChart($('rssi-chart'),hist.rssi,{min:-90,max:-30,color:'#5eead4',fill:'rgba(94,234,212,.18)'});
+  const hmax=Math.max(80,Math.ceil(Math.max(...hist.heap,60)/16)*16);
+  drawChart($('heap-chart'),hist.heap,{min:0,max:hmax,color:'#fbbf24',fill:'rgba(251,191,36,.16)'});
+  $('heap-range').textContent='0 / '+hmax+' KB';
+}
 async function st(fillForm=true){
   try{
-    const j=await (await fetch('/api/state')).json();cfg=j.cfg||{};
-    const wx=j.weather||{};
-    $('st').textContent='v'+j.version+' · '+j.state+' · '+(j.ip||'未联网')+' · RSSI '+j.rssi+' · 内存 '+((j.heap/1024)|0)+'K · 运行 '+((j.uptime/60)|0)+'分'
-      +' | 时间 '+(j.time||'--')+' | '+(wx.valid?(wx.desc+' '+wx.temp+'°C 湿'+wx.hum+'%'):'无天气')
-      +' | 电量 '+(j.batt??'--')+'% '+(j.charging?'充电中':'');
+    const r=await fetch('/api/state',{cache:'no-store'});
+    if(!r.ok)throw new Error('HTTP '+r.status);
+    const j=await r.json();cfg=j.cfg||{};
+    updateState(j);
     if(fillForm){
       for(const k of FILL)if($(k)&&document.activeElement!==$(k))$(k).value=cfg[k]??'';
-      if($('brightness')){$('brightness').value=cfg.brightness||0;$('bv').textContent=cfg.brightness||0;}
-      /* 课表/DDL 已移除 */
-      const al=j.alarms||[];for(let i=1;i<=4;i++)if($('alarm'+i)&&document.activeElement!==$('alarm'+i)){const a=al[i-1]||{};$('alarm'+i).value=pad(a.h||0)+':'+pad(a.m||0)+','+(a.mask||0)+','+(a.en?1:0);}
-      if($('esl_partial'))$('esl_partial').checked=!!(cfg.esl_partial);
+      if($('brightness')){$('brightness').value=cfg.brightness??0;$('bv').textContent=cfg.brightness??0;}
+      const al=j.alarms||[];for(let i=1;i<=4;i++)if($('alarm'+i)&&document.activeElement!==$('alarm'+i)){const a=al[i-1]||{};$( 'alarm'+i).value=pad(a.h||0)+':'+pad(a.m||0)+','+(a.mask||0)+','+(a.en?1:0);}
+      if($('esl_partial'))$('esl_partial').checked=!!cfg.esl_partial;
       const eo=cfg.esl_opts||0;['o0','o1','o2','o3'].forEach((id,bi)=>{if($(id))$(id).checked=!!(eo&(1<<bi));});
     }
-  }catch(e){$('st').textContent='连不上板子：'+e}
+  }catch(e){updateState({state:'离线',version:'--',rssi:0,heap:0,uptime:0,boots:0,abn:0,time:'--'});toast('连不上板子：'+e.message,true);}
 }
 function collect(){
-  const b={};
-  for(const k of FILL)if($(k))b[k]=$(k).value;
-  for(const k of PW)if($(k)&&$(k).value!=='')b[k]=$(k).value;   // 密码留空=不改，避免误清空
-  /* 课表/DDL 已移除 */
+  const b={};for(const k of FILL)if($(k))b[k]=$(k).value;
+  for(const k of PW)if($(k)&&$(k).value!=='')b[k]=$(k).value;
   for(let i=1;i<=4;i++)if($('alarm'+i))b['alarm'+i]=$('alarm'+i).value;
   if($('esl_partial'))b['esl_partial']=$('esl_partial').checked?1:0;
   let eo=0;for(let i=0;i<4;i++)if($('o'+i)&&$('o'+i).checked)eo|=(1<<i);b['esl_opts']=eo;
   return b;
 }
 async function save(){
-  const r=await fetch('/api/set',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(collect())});
-  $('st').textContent=await r.text();setTimeout(st,600);
+  try{const r=await fetch('/api/set',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(collect())});toast(await r.text());setTimeout(st,600);}
+  catch(e){toast('保存失败：'+e.message,true);}
 }
-async function shot(){
-  const buf=new Uint8Array(await (await fetch('/api/shot')).arrayBuffer());
-  const ctx=$('cv').getContext('2d');const img=ctx.createImageData(240,240);
-  for(let i=0;i<57600;i++){const v=buf[i*2]|(buf[i*2+1]<<8);img.data[i*4]=((v>>11)&31)*255/31;img.data[i*4+1]=((v>>5)&63)*255/63;img.data[i*4+2]=(v&31)*255/31;img.data[i*4+3]=255}
-  ctx.putImageData(img,0,0);
+async function cmd(c){
+  try{const r=await fetch('/api/cmd',{method:'POST',body:c});toast(await r.text());setTimeout(st,700);}
+  catch(e){toast('命令失败：'+e.message,true);}
 }
-let liveTimer=null;
-function liveToggle(){if($('live').checked){shot();liveTimer=setInterval(shot,1000);}else{clearInterval(liveTimer);liveTimer=null;}}
-async function ota(){const f=$('f').files[0];if(!f)return;if(!confirm('升级会重启板子，继续？'))return;
-  $('om').textContent='上传中…';const r=await fetch('/api/ota',{method:'POST',body:f});$('om').textContent=await r.text();}
-async function cmd(c){const r=await fetch('/api/cmd',{method:'POST',body:c});$('st').textContent=await r.text();setTimeout(st,600);}
+const perfHist={heap:[],rssi:[]};
+const PMAX=60;
+function pBars(el,rssi){
+  const bars=[...el.querySelectorAll('span')];
+  let n=0;if(rssi<=-80)n=1;else if(rssi<=-70)n=2;else if(rssi<=-60)n=3;else if(rssi<=-50)n=4;else if(rssi<0)n=5;
+  bars.forEach((b,i)=>{b.className='';if(i<n)b.classList.add(rssi<-70?'warn':'on')});
+}
+function mb(n){return (n/1048576).toFixed(1)+' MB';}
+async function perf(){
+  try{
+    const j=await (await fetch('/api/perf',{cache:'no-store'})).json();
+    let idle=0;for(const t of (j.tasks||[]))if(/IDLE/i.test(t.name||''))idle+=t.cpu||0;
+    const load=Math.max(0,Math.min(100,100-idle));
+    $('perf-mcu').innerHTML=load.toFixed(0)+'<small>%</small>';
+    $('perf-chip').textContent=(j.chip||'ESP32-S3')+' · '+(j.cpu_mhz||'--')+'MHz · '+(j.cores||'--')+' cores';
+    $('perf-heap').innerHTML=((j.heap_free||0)/1024).toFixed(0)+'<small>KB</small>';
+    $('perf-min').textContent='历史最低 '+((j.heap_min||0)/1024).toFixed(0)+' KB';
+    $('perf-block').innerHTML=((j.heap_largest||0)/1024).toFixed(0)+'<small>KB</small>';
+    $('perf-psram').textContent='PSRAM '+((j.psram_free||0)/1048576).toFixed(1)+' / '+((j.psram_total||0)/1048576).toFixed(0)+' MB';
+    $('perf-rssi').innerHTML=(j.rssi?j.rssi:'--')+'<small>dBm</small>';pBars($('perf-rssi-bars'),j.rssi||0);
+    $('perf-wifi-sub').textContent=j.connected?((j.ssid||'')+' · '+(j.ip||'')):'未连接 · reason '+(j.last_reason??'--');
+    $('perf-heap-now').textContent=((j.heap_free||0)/1024).toFixed(0);
+    $('perf-rssi-now').textContent=j.rssi||'--';
+    $('perf-time').textContent='采样 '+new Date().toLocaleTimeString();
+    if(j.heap_free){perfHist.heap.push(j.heap_free/1024);if(perfHist.heap.length>PMAX)perfHist.heap.shift();}
+    if(j.rssi){perfHist.rssi.push(j.rssi);if(perfHist.rssi.length>PMAX)perfHist.rssi.shift();}
+    const hmax=Math.max(96,Math.ceil(Math.max(...perfHist.heap,64)/16)*16);
+    drawChart($('perf-heap-chart'),perfHist.heap,{min:0,max:hmax,color:'#5eead4',fill:'rgba(94,234,212,.18)'});
+    drawChart($('perf-rssi-chart'),perfHist.rssi,{min:-90,max:-30,color:'#fbbf24',fill:'rgba(251,191,36,.16)'});
+    $('perf-heap-range').textContent='0 / '+hmax+' KB';
+    const fp=j.flash_size?mb(j.flash_size):'--';
+    const ap=j.app_part_size?mb(j.app_part_size):'--';
+    $('perf-storage').innerHTML=
+      '<div>FLASH <b style="color:var(--text)">'+fp+'</b> · APP 分区 <b style="color:var(--text)">'+ap+'</b></div>'+
+      '<div>PSRAM <b style="color:var(--text)">'+mb(j.psram_total||0)+'</b></div>'+
+      '<div>NVS <b style="color:var(--text)">'+(j.nvs_used??'--')+' / '+(j.nvs_total??'--')+'</b> entries</div>';
+    const ts=(j.tasks||[]).slice().sort((a,b)=>(b.cpu||0)-(a.cpu||0)).slice(0,8);
+    $('perf-tasks').innerHTML=ts.map(t=>{
+      const p=Math.max(0,Math.min(100,t.cpu||0));
+      return '<div style="display:grid;grid-template-columns:86px 46px 1fr;gap:8px;align-items:center;margin:5px 0">'+
+        '<span style="color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+(t.name||'?')+'</span>'+
+        '<span>'+p.toFixed(1)+'%</span>'+
+        '<span style="height:5px;background:var(--line);border-radius:3px;overflow:hidden"><i style="display:block;height:100%;width:'+p+'%;background:'+(p>75?'#fb7185':p>45?'#fbbf24':'#5eead4')+'"></i></span></div>';
+    }).join('');
+  }catch(e){toast('性能数据读取失败：'+e.message,true);}
+}
 function rb(){if(confirm('重启板子？'))cmd('REBOOT');}
-async function lg(){const t=await (await fetch('/api/log')).text();$('logbox').textContent=t||'(空)';}
-async function saveAdv(){const t=$('adv').value.trim();if(!t)return;const r=await fetch('/api/set',{method:'POST',body:t});$('am').textContent=await r.text();st();}
+async function lg(){try{const t=await (await fetch('/api/log')).text();$('logbox').textContent=t||'(空)';}catch(e){toast('日志读取失败',true);}}
+async function saveAdv(){const t=$('adv').value.trim();if(!t)return;try{const r=await fetch('/api/set',{method:'POST',body:t});$('am').textContent=await r.text();toast(await r.text());st();}catch(e){toast('JSON 失败',true);}}
 $('brightness').oninput=e=>$('bv').textContent=e.target.value;
-setInterval(function(){st(false);},1000);st(true);
+setInterval(()=>{st(false)},2000);st(true);
+setInterval(perf,3000);perf();
+window.addEventListener('resize',()=>{drawChart($('rssi-chart'),hist.rssi,{min:-90,max:-30,color:'#5eead4',fill:'rgba(94,234,212,.18)'});const hmax=Math.max(80,Math.ceil(Math.max(...hist.heap,60)/16)*16);drawChart($('heap-chart'),hist.heap,{min:0,max:hmax,color:'#fbbf24',fill:'rgba(251,191,36,.16)'});const ph=Math.max(96,Math.ceil(Math.max(...perfHist.heap,64)/16)*16);drawChart($('perf-heap-chart'),perfHist.heap,{min:0,max:ph,color:'#5eead4',fill:'rgba(94,234,212,.18)'});drawChart($('perf-rssi-chart'),perfHist.rssi,{min:-90,max:-30,color:'#fbbf24',fill:'rgba(251,191,36,.16)'});});
 </script>
+</body>
+</html>

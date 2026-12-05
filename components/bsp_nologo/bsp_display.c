@@ -1,4 +1,4 @@
-﻿#include "bsp_display.h"
+#include "bsp_display.h"
 #include "board_pins.h"
 #include "font_data.h"
 
@@ -529,7 +529,11 @@ void bsp_display_flush(void)
             any_timeout = true;
             /* DMA 可能还在读 band[0]，等这一带真正完成再覆盖下一带
                （不能只等一个二进制信号，旧唤醒不算） */
-            flush_wait(s_last_draw_seq, 500);
+            if (!flush_wait(s_last_draw_seq, 500)) {
+                /* 还不完成：别再覆盖 band，否则 DMA 读到新数据会花屏。
+                   保留脏区，交给下一次 flush 重刷。 */
+                break;
+            }
         }
     }
     if (any_timeout) {

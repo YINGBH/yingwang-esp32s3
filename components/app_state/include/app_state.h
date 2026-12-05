@@ -21,6 +21,8 @@ typedef enum {
     APP_ST_ONLINE,
     APP_ST_NOWIFI,
     APP_ST_ERROR,
+    APP_ST_WAIT,
+    APP_ST_NIGHT,  /* 夜间休眠：关 WiFi / 只显示时间 */
 } app_state_t;
 
 /* 网页请求的动作 */

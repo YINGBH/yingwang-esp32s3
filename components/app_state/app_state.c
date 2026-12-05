@@ -114,6 +114,8 @@ const char *app_state_name(app_state_t st)
     case APP_ST_ONLINE: return "已认证";
     case APP_ST_NOWIFI: return "未连接";
     case APP_ST_ERROR:  return "失败";
+    case APP_ST_WAIT:   return "待认证";
+    case APP_ST_NIGHT:  return "睡眠模式";
     default:            return "就绪";
     }
 }
@@ -127,6 +129,8 @@ const char *app_state_color(app_state_t st)
     case APP_ST_LOGIN:  return "orange";
     case APP_ST_NOWIFI:
     case APP_ST_ERROR:  return "red";
+    case APP_ST_WAIT:   return "yellow";
+    case APP_ST_NIGHT:  return "purple";
     default:            return "gray";
     }
 }
@@ -335,6 +339,7 @@ const char *app_evt_name(uint8_t kind)
 
 void app_evt_add(uint8_t kind, uint8_t code)
 {
+    lock();
     evt_load();
     time_t now = time(NULL);
     evt_rec_t *e = &s_evt.r[s_evt.next % EVT_MAX];
@@ -351,6 +356,7 @@ void app_evt_add(uint8_t kind, uint8_t code)
         nvs_commit(h);
         nvs_close(h);
     }
+    unlock();
 }
 
 int app_evt_dump(char *out, size_t cap)
@@ -358,6 +364,7 @@ int app_evt_dump(char *out, size_t cap)
     if (out == NULL || cap == 0) {
         return 0;
     }
+    lock();
     evt_load();
     out[0] = '\0';
     size_t used = 0;
@@ -388,11 +395,13 @@ int app_evt_dump(char *out, size_t cap)
         used += (size_t) w;
         printed++;
     }
+    unlock();
     return printed;
 }
 
 void app_evt_clear(void)
 {
+    lock();
     memset(&s_evt, 0, sizeof(s_evt));
     s_evt_loaded = true;
     nvs_handle_t h;
@@ -401,4 +410,5 @@ void app_evt_clear(void)
         nvs_commit(h);
         nvs_close(h);
     }
+    unlock();
 }

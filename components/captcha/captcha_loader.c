@@ -44,6 +44,9 @@ static uint32_t s_crc = 0;
 /* 模型副本常驻 PSRAM：推理不再读 flash，也与 storage 分区的写/擦解耦。
    热更重载时先分配新副本再释放旧的，保证推理侧缓存的来源指针一定变化。 */
 static uint8_t *s_model_copy = NULL;
+/* 上一代模型：重载时先保留一代再释放，避免正在跑的识别拿到已 free 的指针（UAF）。
+   只保留一代，最多多占一个模型（~383KB PSRAM），重载两次后旧的自然回收。 */
+static uint8_t *s_model_prev = NULL;
 
 /* BUG-13: 加载（含失败重试）必须串行；s_loaded 只在真正成功后才置位，
    否则首次失败会被永久缓存，后面烧好模型也恢复不了。 */
@@ -204,11 +207,13 @@ static esp_err_t load_locked(void)
     CM_W4 = data;           data += counts[6];   CM_W4_S = scales[6];
     CM_B4 = data;                                CM_B4_S = scales[7];
 
-    /* 先让 CM_* 指向新副本，再释放旧副本 */
-    if (s_model_copy != NULL) {
-        free(s_model_copy);
-    }
+    /* 先让 CM_* 指向新副本；旧副本保留一代再释放（见 s_model_prev 注释） */
+    uint8_t *old = s_model_copy;
     s_model_copy = copy;
+    if (s_model_prev != NULL) {
+        free(s_model_prev);
+    }
+    s_model_prev = old;
 
     s_params = (uint32_t) total_elems;
     s_bytes = need;
@@ -238,6 +243,24 @@ esp_err_t captcha_model_load(void)
 bool captcha_model_ready(void)
 {
     return s_err == ESP_OK;
+}
+
+/* 重新从 storage 分区加载模型（热更换模型后不用重启）。
+   调用时机建议设备空闲（没有正在进行的登录/识别），虽然旧副本会保留一代
+   以防 UAF，但并发重载仍可能让一次识别拿到一半新一半旧的权重。 */
+esp_err_t captcha_model_reload(void)
+{
+    SemaphoreHandle_t lock = load_lock_get();
+    if (lock) {
+        xSemaphoreTake(lock, portMAX_DELAY);
+    }
+    s_loaded = false;
+    s_err = ESP_ERR_INVALID_STATE;
+    esp_err_t rc = load_locked();
+    if (lock) {
+        xSemaphoreGive(lock);
+    }
+    return rc;
 }
 
 void captcha_model_get_info(captcha_model_info_t *out)

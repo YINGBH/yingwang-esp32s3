@@ -82,10 +82,21 @@ static float *scale_weights(const int16_t *w16, int n, float ws, wcache_t *cache
         free(cache->buf);
         cache->buf = NULL;
     }
-    /* 权重是内层循环最热的数组，优先内部 RAM；不够再退回 PSRAM */
-    float *buf = heap_caps_malloc((size_t) n * sizeof(float), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (buf == NULL) {
+    /* 大权重（如 conv2 的 18KB）放 PSRAM：放内部 RAM 会在每次模型重载时
+       形成“free 18KB → 再 malloc 18KB”的大块空洞，压测里最大连续块
+       长期低于 20KB 会触发内存看门狗自愈重启。小权重仍优先内部 RAM。 */
+    bool large = ((size_t) n * sizeof(float) > 4096);
+    float *buf = NULL;
+    if (large) {
         buf = heap_caps_malloc((size_t) n * sizeof(float), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (buf == NULL) {
+            buf = heap_caps_malloc((size_t) n * sizeof(float), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        }
+    } else {
+        buf = heap_caps_malloc((size_t) n * sizeof(float), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (buf == NULL) {
+            buf = heap_caps_malloc((size_t) n * sizeof(float), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        }
     }
     if (buf == NULL) {
         cache->n = -1;                      /* 标记：无法预缩放，本次识别直接报错 */

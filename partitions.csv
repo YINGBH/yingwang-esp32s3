@@ -1,16 +1,19 @@
-# 分区表：16MB Flash（板子实测 16384k，日志每次启动都报
-# "Detected size(16384k) larger than the size in the binary image header(8192k)"）
+# 分区表：16MB Flash（板子实测 16384k）
 #
-# 之前的 8MB 布局浪费了一半 flash。现在按真实的 16MB 排：
+# 现在的 OTA 双分区布局（v3.0.1 起）：
 #
-#   0x009000  nvs        24 KB   NVS（配置 / 统计 / 备用网络）
-#   0x00F000  phy_init    4 KB   射频校准数据
-#   0x010000  factory    12 MB   固件（当前 1.4MB，余量极大）
-#   0xC10000  storage   3.9 MB   验证码模型 + 背景图 + 样本（模型在分区起始偏移 0）
-#   0xFF0000  coredump   64 KB   崩溃转储
+#   0x009000  nvs         24 KB   NVS（配置 / 统计 / 备用网络 / 事件环）
+#   0x00F000  otadata      8 KB   OTA 槽位选择
+#   0x011000  phy_init     4 KB   射频校准数据
+#   0x020000  ota_0      6.08 MB  应用槽 A（当前约 2.1MB）
+#   0x610000  ota_1      6.08 MB  应用槽 B（OTA 写入这里再切）
+#   0xC10000  storage    3.88 MB  验证码模型 + 背景图 + 样本（模型在分区起始偏移 0）
+#   0xFF0000  coredump    64 KB   崩溃转储
 #             ---------------
 #   总长 0x1000000 = 16 MB
 #
+# 升级提示：应用写 0x20000，整片镜像写 0x0；
+#           从旧 factory@0x10000 布局升级，先整片写一次 0x0。
 # 注意：model_q.bin 和背景图都在 storage 分区里，
 #       分区位置变了必须把 model_q.bin 重烧到 0xC10000。
 #

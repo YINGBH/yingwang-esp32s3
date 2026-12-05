@@ -1,6 +1,7 @@
 #include "config_store.h"
 
 #include <string.h>
+#include <stdlib.h>
 
 #include "esp_log.h"
 #include "nvs.h"
@@ -14,7 +15,14 @@ static const char *TAG = "config";
 #define NVS_KEY       "settings"
 #define CFG_MAGIC     0x554E4943   /* "UNIC" */
 
-static app_settings_t s_cfg;
+/* 双缓冲：config_store_get() 会被 main/ui 任务不加锁直接读，
+   而 save() 来自网页/串口/每日一言任务。单缓冲时读侧可能读到
+   "写了一半"的结构（字符串被覆盖到一半）。改成双缓冲 + 指针原子切换：
+   写侧只改另一块，改完再切指针，读侧要么拿到旧配置要么新配置，绝不撕裂。
+   （多占约 2KB 静态 RAM，换来无锁读一致性，值得） */
+static app_settings_t s_buf[2];
+static app_settings_t *volatile s_cfg_p = &s_buf[0];
+#define s_cfg (*s_cfg_p)
 static app_settings_t s_defaults;   /* 编译期默认值，给旧 blob 补新字段用 */
 static uint32_t s_generation = 0;
 static bool s_inited = false;
@@ -93,15 +101,38 @@ esp_err_t config_store_init(const app_settings_t *defaults)
 
     app_settings_t stored;
     memset(&stored, 0, sizeof(stored));
-    size_t len = sizeof(stored);
-    err = nvs_get_blob(h, NVS_KEY, &stored, &len);
+
+    /* 先查实际长度，再按“前缀兼容”读取：
+       旧固件(小 blob) 升级时新增字段读 0；
+       新固件写入后降级/回滚(大 blob) 时，nvs_get_blob 会因缓冲区不够返回
+       INVALID_LENGTH，原逻辑会整块丢弃而丢配置。这里按实际长度读进临时缓冲，
+       只拷贝当前结构体能容纳的前缀（字段约定只允许追加）。 */
+    size_t real_len = 0;
+    if (nvs_get_blob(h, NVS_KEY, NULL, &real_len) != ESP_OK || real_len < sizeof(uint32_t)) {
+        nvs_close(h);
+        ESP_LOGI(TAG, "NVS 里没有有效配置，使用编译期默认值");
+        s_inited = true;
+        return ESP_OK;
+    }
+    uint8_t *tmp = (uint8_t *) malloc(real_len);
+    if (tmp == NULL) {
+        nvs_close(h);
+        ESP_LOGW(TAG, "配置读取临时缓冲分配失败，使用默认值");
+        s_inited = true;
+        return ESP_OK;
+    }
+    size_t len = real_len;
+    err = nvs_get_blob(h, NVS_KEY, tmp, &len);
+    if (err == ESP_OK) {
+        size_t cpy = len < sizeof(stored) ? len : sizeof(stored);
+        memcpy(&stored, tmp, cpy);
+    }
+    free(tmp);
     nvs_close(h);
 
-    /* len <= sizeof(stored)：兼容旧固件存下的更小 blob，
-       新增字段（比如屏幕方向 rot）读出来是 0，不会因为结构体变大就丢配置。 */
     /* magic 在结构体开头：校验不过就整块丢弃，用编译期默认值。
        默认值里已经包含 WiFi / 密码 / 静态 IP，重置后依然能正常联网。 */
-    if (err == ESP_OK && stored.magic == CFG_MAGIC) {
+    if (err == ESP_OK && len >= sizeof(uint32_t) && stored.magic == CFG_MAGIC) {
         s_cfg = stored;
         ensure_strings_nul(&s_cfg);   /* 旧 blob 可能全满无结尾串，读后兜底 */
         /* 旧固件存的 blob 没有门户三项，读出来是空串：用编译期默认值补上，
@@ -178,7 +209,9 @@ const char *config_esl_text(const app_settings_t *c)
 
 const app_settings_t *config_store_get(void)
 {
-    return &s_cfg;
+    app_settings_t *p = s_cfg_p;
+    __sync_synchronize();       /* 读到指针后再读字段，确保看到的是完整一份 */
+    return (const app_settings_t *) p;
 }
 
 void config_store_snapshot(app_settings_t *out)
@@ -214,7 +247,11 @@ esp_err_t config_store_save(const app_settings_t *s)
 
     if (err == ESP_OK) {
         cfg_lock();
-        s_cfg = tmp;
+        /* 写到"另一块"，再原子切换指针；读侧永远看到完整结构 */
+        app_settings_t *dst = (s_cfg_p == &s_buf[0]) ? &s_buf[1] : &s_buf[0];
+        *dst = tmp;
+        __sync_synchronize();
+        s_cfg_p = dst;
         s_generation++;
         cfg_unlock();
         ESP_LOGI(TAG, "配置已保存（第 %u 次修改）", (unsigned) s_generation);

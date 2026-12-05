@@ -5,6 +5,8 @@
 
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 
 static const char *TAG = "trk_scan";
 
@@ -34,6 +36,28 @@ static uint32_t s_expect_ms = 0;
 
 static trk_raw_t s_raw[TRK_RAW_MAX];
 static int s_raw_n = 0;
+
+/* s_slots/s_raw 被 BLE 回调(feed) 写、被 UI/串口读：加锁防撕裂 */
+static SemaphoreHandle_t s_trk_lock = NULL;
+static StaticSemaphore_t s_trk_lock_buf;
+static portMUX_TYPE s_trk_init_mux = portMUX_INITIALIZER_UNLOCKED;
+static void trk_lock(void)
+{
+    portENTER_CRITICAL(&s_trk_init_mux);
+    if (s_trk_lock == NULL) {
+        s_trk_lock = xSemaphoreCreateMutexStatic(&s_trk_lock_buf);
+    }
+    portEXIT_CRITICAL(&s_trk_init_mux);
+    if (s_trk_lock) {
+        xSemaphoreTake(s_trk_lock, portMAX_DELAY);
+    }
+}
+static void trk_unlock(void)
+{
+    if (s_trk_lock) {
+        xSemaphoreGive(s_trk_lock);
+    }
+}
 
 /* ============================================================ 指纹匹配 */
 
@@ -343,12 +367,14 @@ uint32_t tracker_scan_expect_ms(void)
 
 void tracker_scan_begin(void)
 {
+    trk_lock();
     memset(s_slots, 0, sizeof(s_slots));
     memset(s_raw, 0, sizeof(s_raw));
     s_raw_n = 0;
     s_count = 0;
     s_busy = true;
     s_started_us = esp_timer_get_time();
+    trk_unlock();
     ESP_LOGI(TAG, "开始收集");
 }
 
@@ -363,12 +389,14 @@ void tracker_scan_feed(const uint8_t *addr, int8_t rssi, const uint8_t *ad, int 
     char nm[17];
     enrich(ad, len, &v, &conf, &cls, nm, sizeof(nm));
 
+    trk_lock();
     /* 认不出来的：留原始载荷 */
     if (v == TRK_UNKNOWN && cls == TRK_CLS_OTHER) {
         for (int i = 0; i < s_raw_n; i++) {
             if (memcmp(s_raw[i].addr, addr, 6) == 0) {
                 s_raw[i].rssi = rssi;
                 s_raw[i].seen++;
+                trk_unlock();
                 return;
             }
         }
@@ -380,6 +408,7 @@ void tracker_scan_feed(const uint8_t *addr, int8_t rssi, const uint8_t *ad, int 
             r->len = (uint8_t) (len > (int) sizeof(r->data) ? sizeof(r->data) : len);
             memcpy(r->data, ad, r->len);
         }
+        trk_unlock();
         return;
     }
 
@@ -403,6 +432,7 @@ void tracker_scan_feed(const uint8_t *addr, int8_t rssi, const uint8_t *ad, int 
         }
     }
     if (s == NULL) {
+        trk_unlock();
         return;
     }
     s->vendor = v;
@@ -415,14 +445,18 @@ void tracker_scan_feed(const uint8_t *addr, int8_t rssi, const uint8_t *ad, int 
     s->rssi_last = rssi;
     s->seen++;
     s->last_us = esp_timer_get_time();
+    trk_unlock();
 }
 
 void tracker_scan_finish(uint32_t cost_ms)
 {
+    trk_lock();
     s_busy = false;
     s_cost_ms = cost_ms;
     s_finished_us = esp_timer_get_time();
-    ESP_LOGI(TAG, "结束：%d 台设备，用时 %u ms", s_count, (unsigned) cost_ms);
+    int cnt = s_count;
+    trk_unlock();
+    ESP_LOGI(TAG, "结束：%d 台设备，用时 %u ms", cnt, (unsigned) cost_ms);
 }
 
 bool tracker_scan_busy(void)
@@ -432,7 +466,10 @@ bool tracker_scan_busy(void)
 
 int tracker_scan_count(void)
 {
-    return s_count;
+    trk_lock();
+    int n = s_count;
+    trk_unlock();
+    return n;
 }
 
 uint32_t tracker_scan_last_cost_ms(void)
@@ -459,22 +496,26 @@ uint32_t tracker_scan_last_age_ms(void)
 int tracker_scan_vendor_count(trk_vendor_t v)
 {
     int n = 0;
+    trk_lock();
     for (int i = 0; i < MAX_ENTRIES; i++) {
         if (s_slots[i].used && s_slots[i].vendor == v) {
             n++;
         }
     }
+    trk_unlock();
     return n;
 }
 
 int tracker_scan_class_count(trk_class_t c)
 {
     int n = 0;
+    trk_lock();
     for (int i = 0; i < MAX_ENTRIES; i++) {
         if (s_slots[i].used && s_slots[i].cls == (uint8_t) c) {
             n++;
         }
     }
+    trk_unlock();
     return n;
 }
 
@@ -483,6 +524,7 @@ int tracker_scan_top(trk_entry_t *out, int max)
     if (out == NULL || max <= 0) {
         return 0;
     }
+    trk_lock();
     bool taken[MAX_ENTRIES] = { false };
     int n = 0;
     while (n < max) {
@@ -512,6 +554,7 @@ int tracker_scan_top(trk_entry_t *out, int max)
         memcpy(out[n].name, s_slots[best].name, sizeof(out[n].name));
         n++;
     }
+    trk_unlock();
     return n;
 }
 
@@ -520,18 +563,24 @@ int tracker_scan_raw(trk_raw_t *out, int max)
     if (out == NULL || max <= 0) {
         return 0;
     }
+    trk_lock();
     int n = s_raw_n < max ? s_raw_n : max;
     memcpy(out, s_raw, sizeof(trk_raw_t) * (size_t) n);
+    trk_unlock();
     return n;
 }
 
 int tracker_scan_unknown_count(void)
 {
-    return s_raw_n;
+    trk_lock();
+    int n = s_raw_n;
+    trk_unlock();
+    return n;
 }
 
 void tracker_scan_clear(void)
 {
+    trk_lock();
     memset(s_slots, 0, sizeof(s_slots));
     memset(s_raw, 0, sizeof(s_raw));
     s_raw_n = 0;
@@ -539,6 +588,7 @@ void tracker_scan_clear(void)
     s_busy = false;
     s_cost_ms = 0;
     s_finished_us = 0;
+    trk_unlock();
 }
 
 int tracker_scan_classify(const uint8_t *ad, int len, int *out_cls, int *out_conf,

@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 联通校园宽带自动登录 · ESP32-S3（Nologo 星智 1.54 寸屏）
  *
  * 全本地运行：WiFi → 探测劫持 → 抓 AC 参数 → 取验证码 → 本地识别
@@ -77,7 +77,8 @@ static const char *TAG = "main";
 /* ------------------------------------------------------------------ 状态 */
 
 typedef enum {
-    ST_BOOT, ST_WIFI, ST_PROBE, ST_LOGIN, ST_ONLINE, ST_NOWIFI, ST_ERROR
+    ST_BOOT, ST_WIFI, ST_PROBE, ST_LOGIN, ST_ONLINE, ST_NOWIFI, ST_ERROR,
+    ST_NIGHT = APP_ST_NIGHT   /* 与 app_state.h 对齐：夜间休眠显示"睡眠模式" */
 } state_t;
 
 typedef enum {
@@ -89,7 +90,8 @@ typedef enum {
     SC_TRACKER,          /* 扫描页：手动扫一次 BLE 追踪标签 */
     SC_WEATHER,          /* 天气页：当前天气 + 3 天预报 */
     SC_QR,               /* 二维码页：WiFi / 仓库，短按 BOOT 切换 */
-    SC_WEB,              /* 网页页：长按 BOOT 启停板载网页，启动后暂停其它后台 */
+    SC_WEB,
+    SC_PERF,             /* 性能页：MCU / WiFi / 内存 / 储存占用 */              /* 网页页：长按 BOOT 启停板载网页，启动后暂停其它后台 */
     /* DDL / 课表已弃用：保留枚举只为旧数据兼容，不进翻页循环、不可跳转 */
     SC_DDL,
     SC_TT,
@@ -205,17 +207,23 @@ static int64_t  s_noise_until_ms = 0;         /* 提醒持续到这个时刻 */
 #define NOISE_PCT      70        /* 电平超过 70% 算吵 */
 #define NOISE_HOLD_MS  5000      /* 连续 5 秒才提醒 */
 #define NOISE_SHOW_MS  30000     /* 提醒显示 30 秒 */
-/* 夜间省电：WiFi 大部分时间关闭，整点才开一会儿对时/取天气 */
+/* 夜间省电分两段：
+   22:00~06:00 关 WiFi 并强制息屏（背光全关）；
+   06:00~08:30 开 WiFi 做早间认证，屏幕低亮 10% 只显示 HH:MM；
+   08:30 后恢复正常显示。 */
 static volatile bool     s_night_idle = false;
+static volatile bool     s_manual_wifi_off = false;  /* 串口/网页手动 WIFIOFF：白天别自动开回 */
+static volatile bool     s_sleep_screen_off = false; /* 22:00~06:00：强制息屏 */
+static volatile bool     s_morning_lite = false;     /* 06:00~08:30：早间低亮时间 */
 
-/* 夜间极简省电显示（和关 WiFi 同一时段 22:00~06:00）：
+/* 极简省电显示：
    - 背光压到 NIGHT_LITE_BL(10)，黑底只画 HH:MM，不画状态栏/天气/日期/角标
    - 30 秒查一次、只在分钟变化时才刷屏（正常时钟页是 150ms 一查）
    - 任意按键临时唤醒 60 秒看正常页面，到点自动回到极简时钟
    req 由 night_wifi_task 写，on/渲染只在 ui_task 里做，避免跨任务碰帧缓冲 */
 #define NIGHT_LITE_BL        10
 #define NIGHT_LITE_WAKE_MS   (60LL * 1000)
-static volatile bool     s_night_lite_req = false;   /* 夜间任务：该不该开极简模式 */
+static volatile bool     s_night_lite_req = false;   /* 兼容旧路径：该不该开极简模式 */
 static volatile bool     s_night_lite_on = false;    /* UI 侧：当前是否已生效 */
 static bool              s_night_lite_dirty = true;  /* 需要整屏清一次 */
 static int               s_night_lite_min = -1;     /* 上次画的分钟数 */
@@ -291,6 +299,7 @@ static const char *state_text(int st, uint16_t *color)
     case ST_ONLINE: *color = TH_OK;  return "已认证";
     case ST_NOWIFI: *color = TH_WARN;    return "未连接";
     case ST_ERROR:  *color = TH_WARN;    return "失败";
+    case ST_NIGHT:  *color = COLOR_SLEEP; return "睡眠模式";
     default:        *color = TH_DIM;   return "就绪";
     }
 }
@@ -401,6 +410,22 @@ static int check_interval_s(void)
         }
     }
     return APP_CHECK_INTERVAL_S;
+}
+
+/* 按检查周期睡眠，但每 500ms 看一眼 WiFi 状态。 */
+static void sleep_check_interval(void)
+{
+    bool was_connected = wifi_sta_connected();
+    bool had_ip = (wifi_sta_ip()[0] != '\0');
+    int total_ms = check_interval_s() * 1000;
+    for (int waited = 0; waited < total_ms; waited += 500) {
+        vTaskDelay(pdMS_TO_TICKS(500));
+        bool now_connected = wifi_sta_connected();
+        bool has_ip = (wifi_sta_ip()[0] != '\0');
+        if (now_connected != was_connected || has_ip != had_ip) {
+            return;
+        }
+    }
 }
 
 /* 低电量：剩余时间 ≤ batt_low_min（默认 15 分钟）且没在充电 */
@@ -2087,6 +2112,159 @@ static void render_sys(void)
     }
 }
 
+/* ---------------------------------------------------------------- 性能页 */
+/* MCU / WiFi / 内存 / 储存占用：只读采样，不截屏、不做文件上传 */
+/* 与网页端一致的深色卡片配色（RGB565） */
+static const uint16_t UI_BG     = RGB565(10, 13, 18);
+static const uint16_t UI_SURF   = RGB565(18, 25, 34);
+static const uint16_t UI_LINE   = RGB565(34, 48, 61);
+static const uint16_t UI_TEXT   = RGB565(230, 237, 245);
+static const uint16_t UI_MUTED  = RGB565(143, 161, 179);
+static const uint16_t UI_ACCENT = RGB565(94, 234, 212);
+static const uint16_t UI_AMBER  = RGB565(251, 191, 36);
+static const uint16_t UI_ROSE   = RGB565(251, 113, 133);
+
+static void draw_perf_card(int x, int y, int w, int h)
+{
+    bsp_display_fill_rect(x, y, w, h, UI_SURF);
+    bsp_display_rect(x, y, w, h, UI_LINE);
+    bsp_display_fill_rect(x + 8, y + 8, 24, 3, UI_ACCENT);
+}
+
+static void draw_perf_progress(int x, int y, int w, int pct, uint16_t color)
+{
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    bsp_display_fill_rect(x, y, w, 4, UI_LINE);
+    bsp_display_fill_rect(x, y, w * pct / 100, 4, color);
+}
+
+/* 画 WiFi 信号 5 格竖条 */
+static void draw_perf_signal(int y, int rssi)
+{
+    int level = 0;
+    if (rssi >= -55) level = 5;
+    else if (rssi >= -65) level = 4;
+    else if (rssi >= -75) level = 3;
+    else if (rssi >= -85) level = 2;
+    else level = 1;
+    for (int i = 0; i < 5; i++) {
+        int h = 4 + i * 4;
+        bsp_display_fill_rect(202 + i * 7, y + 20 - h, 5, h,
+                              i < level ? UI_ACCENT : UI_LINE);
+    }
+}
+
+/* ---------------------------------------------------------------- 性能页 */
+/* MCU / WiFi / 内存 / 储存占用：与网页端一致的深色卡片式可视化 UI */
+/* ---------------------------------------------------------------- 性能页 */
+/* MCU / WiFi / 内存 / 储存占用：与网页端一致的深色卡片式可视化 UI */
+/* ---------------------------------------------------------------- 性能页 */
+/* MCU / WiFi / 内存 / 储存占用：与网页端一致的深色卡片式可视化 UI */
+static void render_perf(void)
+{
+    char buf[96];
+    bsp_display_fill_rect(0, 0, 240, 240, UI_BG);
+
+    esp_chip_info_t chip;
+    esp_chip_info(&chip);
+    uint32_t cpu_mhz = CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ;
+
+    UBaseType_t nt = uxTaskGetNumberOfTasks();
+    static TaskStatus_t ts[24];
+    UBaseType_t ntask = uxTaskGetSystemState(ts, 24, NULL);
+    uint64_t run_total = 0;
+    for (UBaseType_t i = 0; i < ntask; i++) {
+        run_total += ts[i].ulRunTimeCounter;
+    }
+    uint64_t idle_run = 0;
+    for (UBaseType_t i = 0; i < ntask; i++) {
+        if (ts[i].pcTaskName && strncmp(ts[i].pcTaskName, "IDLE", 4) == 0) {
+            idle_run += ts[i].ulRunTimeCounter;
+        }
+    }
+    int cpu_pct = run_total ? (int)(100 - idle_run * 100 / run_total) : 0;
+
+    size_t heap_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    size_t heap_min  = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL);
+    size_t heap_max  = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+    size_t heap_total= heap_caps_get_total_size(MALLOC_CAP_INTERNAL);
+    int mem_pct = heap_total ? (int)((heap_total - heap_free) * 100 / heap_total) : 0;
+
+    size_t ps_free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+    size_t ps_total= heap_caps_get_total_size(MALLOC_CAP_SPIRAM);
+    int ps_pct = ps_total ? (int)((ps_total - ps_free) * 100 / ps_total) : 0;
+
+    uint32_t flash_size = 0;
+    esp_flash_get_size(NULL, &flash_size);
+    const esp_partition_t *run = esp_ota_get_running_partition();
+    int flash_pct = (flash_size && run) ? (int)(run->size * 100 / flash_size) : 0;
+
+    bool conn = wifi_sta_connected();
+    int rssi = conn ? wifi_sta_rssi() : -90;
+
+    /* ---- 顶部标题与状态胶囊 ---- */
+    bsp_display_text(10, 4, "PERFORMANCE", UI_MUTED, UI_BG, 1);
+    bsp_display_text(10, 14, "性能", UI_TEXT, UI_BG, 2);
+    uint16_t stc = UI_ACCENT;
+    const char *st = state_text(s_state, &stc);
+    bsp_display_fill_rect(166, 14, 64, 22, stc);
+    bsp_display_text(172, 18, st, UI_BG, stc, 1);
+
+    /* ---- 2x2 KPI 卡片：加大留白，避免字号挤压 ---- */
+    int cw = 108, x1 = 8, x2 = 124;
+    int y1 = 50, h1 = 72;
+    int y2 = 126, h2 = 72;
+
+    draw_perf_card(x1, y1, cw, h1);
+    bsp_display_text(x1 + 8, y1 + 10, "MCU 240M", UI_MUTED, UI_SURF, 1);
+    snprintf(buf, sizeof(buf), "%d%%", cpu_pct);
+    bsp_display_text(x1 + 8, y1 + 28, buf,
+                     cpu_pct > 80 ? UI_ROSE : UI_ACCENT, UI_SURF, 2);
+    draw_perf_progress(x1 + 8, y1 + h1 - 10, cw - 16, cpu_pct,
+                       cpu_pct > 80 ? UI_ROSE : UI_ACCENT);
+
+    draw_perf_card(x2, y1, cw, h1);
+    snprintf(buf, sizeof(buf), "MEM 低%uK", (unsigned)(heap_min / 1024));
+    bsp_display_text(x2 + 8, y1 + 10, buf, UI_MUTED, UI_SURF, 1);
+    snprintf(buf, sizeof(buf), "%uK", (unsigned)(heap_free / 1024));
+    bsp_display_text(x2 + 8, y1 + 28, buf, UI_ACCENT, UI_SURF, 2);
+    draw_perf_progress(x2 + 8, y1 + h1 - 10, cw - 16, mem_pct,
+                       mem_pct > 80 ? UI_ROSE : UI_ACCENT);
+
+    draw_perf_card(x1, y2, cw, h2);
+    bsp_display_text(x1 + 8, y2 + 10, "PSRAM 空闲", UI_MUTED, UI_SURF, 1);
+    snprintf(buf, sizeof(buf), "%.1fM", (double)ps_free / 1048576.0);
+    bsp_display_text(x1 + 8, y2 + 28, buf, UI_TEXT, UI_SURF, 2);
+    draw_perf_progress(x1 + 8, y2 + h2 - 10, cw - 16, ps_pct, UI_ACCENT);
+
+    draw_perf_card(x2, y2, cw, h2);
+    snprintf(buf, sizeof(buf), "FLASH %uM", (unsigned)(flash_size / (1024 * 1024)));
+    bsp_display_text(x2 + 8, y2 + 10, buf, UI_MUTED, UI_SURF, 1);
+    snprintf(buf, sizeof(buf), "%d%%", flash_pct);
+    bsp_display_text(x2 + 8, y2 + 28, buf, UI_TEXT, UI_SURF, 2);
+    draw_perf_progress(x2 + 8, y2 + h2 - 10, cw - 16, flash_pct, UI_ACCENT);
+
+    /* ---- 底部 WiFi 卡片：单独留出两行空间 ---- */
+    int wy = 200, wh = 38;
+    draw_perf_card(8, wy, 224, wh);
+    bsp_display_text(16, wy + 6, "WiFi", UI_MUTED, UI_SURF, 1);
+    if (conn) {
+        text_clip_px(wifi_sta_ssid(), buf, sizeof(buf), 80, 1);
+    } else {
+        snprintf(buf, sizeof(buf), "未连接");
+    }
+    bsp_display_text(48, wy + 6, buf, conn ? UI_TEXT : UI_MUTED, UI_SURF, 1);
+    draw_perf_signal(wy + 2, rssi);
+    if (conn) {
+        bsp_display_text(16, wy + 20, wifi_sta_ip(), UI_MUTED, UI_SURF, 1);
+        snprintf(buf, sizeof(buf), "%d dBm", rssi);
+        bsp_display_text(140, wy + 20, buf, UI_ACCENT, UI_SURF, 1);
+    } else {
+        bsp_display_text(16, wy + 20, "WiFi 未连接", UI_AMBER, UI_SURF, 1);
+    }
+}
+
 /* UTF-8 字符字节数（只处理 1/2/3/4 字节常见情况） */
 static int utf8_bytes(unsigned char c)
 {
@@ -3240,7 +3418,8 @@ static void apply_bg_rotate(void)
    night_wifi_task 只负责把 s_night_lite_req 和 s_night_idle 翻掉。 */
 static void night_lite_sync(void)
 {
-    bool want = s_night_lite_req && config_night_lite(config_store_get());
+    bool want = s_morning_lite ||
+                (s_night_lite_req && config_night_lite(config_store_get()));
     int64_t now = now_ms();
     int64_t wake = night_lite_wake_get();
 
@@ -3276,17 +3455,20 @@ static void night_lite_sync(void)
         s_night_lite_pending_bl = NIGHT_LITE_BL;
         s_force_redraw = true;
         last_input_set(now);
-        ESP_LOGI(TAG, "夜间省电：WiFi 关 + 背光 %d%% + 只显示时间", NIGHT_LITE_BL);
+        ESP_LOGI(TAG, "极简时钟：背光 %d%% + 只显示时间（%s）",
+                 NIGHT_LITE_BL, s_morning_lite ? "早间低亮" : "夜间省电");
     } else if (!active && s_night_lite_on) {
         s_night_lite_on = false;
         s_night_lite_dirty = true;
         s_bl_level = -1;             /* 交给 pm_tick 按当前时段重算 */
         const app_settings_t *c = config_store_get();
         bsp_display_backlight(0);
-        s_night_lite_pending_bl = c->brightness > 0 ? c->brightness : 80;
+        /* 22:00 切息屏时别先把旧画面点亮：背光直接归零，交给 pm_tick 清屏 */
+        s_night_lite_pending_bl = s_sleep_screen_off ? 0
+                                : (c->brightness > 0 ? c->brightness : 80);
         s_force_redraw = true;
         last_input_set(now);
-        ESP_LOGI(TAG, "夜间省电模式退出：恢复正常显示");
+        ESP_LOGI(TAG, "极简时钟退出：恢复正常显示");
     }
 }
 
@@ -3304,14 +3486,7 @@ static void ui_task(void *arg)
         night_lite_sync();      /* 夜间关 WiFi 时同步进入/退出极简时钟 */
         int sc = s_screen;
 
-        /* 离开网页页自动关闭专注模式，避免忘记关闭导致其它后台一直暂停 */
-        if (s_web_mode && sc != SC_WEB) {
-            webui_stop();
-            s_web_mode = false;
-            time_weather_set_paused(false);
-            s_force_redraw = true;
-            ESP_LOGW(TAG, "离开网页页：自动关闭网页并恢复后台");
-        }
+        /* 网页专注模式不随屏幕页切换自动关闭；只由长按 BOOT / 串口 WEB 显式关闭。 */
 
         if (sc == SC_CAPTCHA) {
             /* 验证码界面由回调自己画，这里不动。
@@ -3354,6 +3529,7 @@ static void ui_task(void *arg)
            IPS 面板长时间显示同一幅高对比画面会留下"鬼影"（切页也不消失），
            定期把整屏像素反向充一次电能明显减轻。0 = 关闭。 */
         if (ANTI_STICK_MIN > 0 &&
+            !s_morning_lite &&
             !(s_night_lite_req && config_night_lite(config_store_get())) &&
             (!s_screen_off || s_aod) &&
             tick_now - last_anti_stick >= (int64_t) ANTI_STICK_MIN * 60 * 1000) {
@@ -3563,6 +3739,9 @@ static void ui_task(void *arg)
         case SC_TT:
             render_tt();
             break;
+        case SC_PERF:
+            render_perf();
+            break;
         case SC_WEB:
             render_web();
             break;
@@ -3650,9 +3829,33 @@ static void pm_tick(void)
 {
     const app_settings_t *c = config_store_get();
 
+    /* 22:00~06:00：强制息屏（背光全关 + 清屏）。
+       按键可临时唤醒 60 秒，到点由这里自动关回去。 */
+    if (s_sleep_screen_off) {
+        int64_t wake = night_lite_wake_get();
+        int64_t now = now_ms();
+        if (wake != 0 && now < wake) {
+            return;                     /* 临时唤醒期间保持亮屏 */
+        }
+        if (wake != 0) {
+            night_lite_wake_set(0);
+        }
+        if (!s_screen_off) {
+            bsp_display_backlight(0);
+            bsp_display_clear(COLOR_BLACK);
+            bsp_display_flush();
+            s_screen_off = true;
+            s_aod = false;
+            s_bl_level = 0;
+            ESP_LOGI(TAG, "夜间休眠：息屏（背光全关）");
+        }
+        return;
+    }
+
     /* 夜间极简模式：背光固定 10、只走分钟级刷新，不走自动调暗/熄屏/AOD。
        临时唤醒的 60 秒里也别 1 分钟不到就熄屏，到点会自己回极简时钟。 */
-    if (s_night_lite_req && config_night_lite(c)) {
+    if (s_morning_lite ||
+        (s_night_lite_req && config_night_lite(c))) {
         last_input_set(now_ms());   /* 退出夜间时不要立刻触发 1 分钟熄屏 */
         return;
     }
@@ -3952,7 +4155,8 @@ static void poll_longpress(void)
         if (bsp_buttons_pressed(btns[i])) {
             /* 长按也先退出极简时钟，否则翻页动作会被极简渲染挡住。
                整个夜间时段都续期，60 秒窗口里再按键也重新计时。 */
-            if (s_night_lite_req && config_night_lite(config_store_get())) {
+            if (s_sleep_screen_off || s_morning_lite ||
+                (s_night_lite_req && config_night_lite(config_store_get()))) {
                 night_lite_wake_set(now + NIGHT_LITE_WAKE_MS);
             }
             if (t0[i] == 0) {
@@ -4131,16 +4335,22 @@ void app_wifi_night(bool on)
 {
     if (on) {
         s_night_idle = true;
-        s_night_lite_req = true;
+        s_manual_wifi_off = true;      /* 手动关：白天不自动开回 */
+        s_night_lite_req = false;
+        s_morning_lite = false;
+        s_sleep_screen_off = true;
         night_lite_wake_set(0);
         if (s_ui_task_h != NULL) {
             xTaskNotifyGive(s_ui_task_h);
         }
         wifi_sta_power(false);
-        set_state(ST_NOWIFI, "夜间休眠");
+        set_state(ST_NIGHT, "夜间休眠（息屏）");
     } else {
         s_night_idle = false;
+        s_manual_wifi_off = false;
         s_night_lite_req = false;
+        s_morning_lite = false;
+        s_sleep_screen_off = false;
         night_lite_wake_set(0);
         if (s_ui_task_h != NULL) {
             xTaskNotifyGive(s_ui_task_h);
@@ -4170,6 +4380,15 @@ void app_force_auth(void)
        现在直接用当前连接去做认证；真需要重连时由下面的等待逻辑处理。 */
     app_state_request(APP_ACT_RETRY);
     ESP_LOGW(TAG, "收到强制认证请求（不断开 WiFi，直接认证）");
+}
+
+/* 串口 AUTHFULL：完整走一遍门户登录。当前强制认证路径本来就会完整提交，
+   这里保留独立入口，避免 usb_console 链接不到符号。 */
+void app_force_login_full(void)
+{
+    s_force_auth = true;
+    app_state_request(APP_ACT_RETRY);
+    ESP_LOGW(TAG, "收到完整强制登录请求");
 }
 
 /* 价签刷新方式（实验开关）：0 整屏 01 01 / 1 局部 01 00。
@@ -4431,9 +4650,10 @@ static void on_button(bsp_button_t btn, void *user)
     /* 夜间时段内任何按键都临时唤醒并续期 60 秒。
        不能只在 s_night_lite_on 时设置：第一次按键后它已经被置 false，
        窗口内再按键就不会续期，到点会把用户正在看的页面踢走。 */
-    if (s_night_lite_req && config_night_lite(config_store_get())) {
+    if (s_sleep_screen_off || s_morning_lite ||
+        (s_night_lite_req && config_night_lite(config_store_get()))) {
         night_lite_wake_set(now_ms() + NIGHT_LITE_WAKE_MS);
-        ESP_LOGI(TAG, "夜间按键：临时唤醒 60 秒（WiFi 仍关闭）");
+        ESP_LOGI(TAG, "夜间/早间按键：临时唤醒 60 秒");
     }
     if (s_tick_on) {
         beep_tick();    /* 短促按键音（可在网页/串口关掉） */
@@ -4912,24 +5132,69 @@ static void night_wifi_task(void *arg)
            这种情况宁可不省电，保持 WiFi 开着等 SNTP 校正。 */
         if (t.tm_year >= 120 && time_weather_is_exact()) {
             int hour = t.tm_hour;
-            /* 22:00 ~ 06:00 = 省电时段（用户要求：路由器这时段是关的，
-               板子开着也连不上，直接关 WiFi） */
+            int minute = t.tm_min;
+            /* 22:00~06:00 关 WiFi + 息屏；06:00~08:30 早间低亮只显示时间 */
             bool night = (hour >= 22) || (hour < 6);
+            bool morning = (hour >= 6 && hour <= 8 &&
+                            !(hour == 8 && minute >= 30));
 
-            if (!night) {
-                /* 白天：如果夜里关过网，这里重新打开 */
-                if (s_night_idle) {
-                    s_night_idle = false;
-                    s_night_lite_req = false;      /* 背光/显示恢复正常 */
+            if (night) {
+                if (!s_night_idle) {
+                    s_night_idle = true;
+                    s_manual_wifi_off = false;     /* 自动夜间：早上要能自己开回 */
+                    s_night_lite_req = false;      /* 这一段不显示时间，直接息屏 */
+                    s_morning_lite = false;
+                    s_sleep_screen_off = true;
                     night_lite_wake_set(0);
-                    /* UI 可能正在极简模式的 5 秒 sleep 里，叫醒它立刻恢复，别等轮询 */
                     if (s_ui_task_h != NULL) {
                         xTaskNotifyGive(s_ui_task_h);
                     }
-                    wifi_sta_power(true);
-                    ESP_LOGW(TAG, "06:00 到了：重新打开 WiFi，等联网后自动认证");
-                    app_evt_add(APP_EVT_NET_ON, 0);
-                    set_state(ST_WIFI, "早上开网");
+                    wifi_sta_power(false);
+                    app_evt_add(APP_EVT_NET_OFF, 0);
+                    set_state(ST_NIGHT, "夜间休眠（息屏）");
+                    ESP_LOGW(TAG, "22:00~06:00 省电：关闭 WiFi，屏幕息屏");
+                }
+                morning_sync_done = false;
+            } else {
+                /* 白天：如果夜里关过网，这里重新打开。
+                   手动 WIFIOFF 例外——用户明确关的，白天不要偷偷开回；
+                   手动关也不该把屏幕锁在"息屏"，所以标志一起清掉。 */
+                if (s_night_idle) {
+                    if (s_manual_wifi_off) {
+                        /* 保持"手动关网"状态，只把息屏解开，别让屏幕一直黑着；
+                           s_night_idle 继续为真，主循环就不会拿关着的 WiFi 去探测。 */
+                        if (s_sleep_screen_off) {
+                            s_sleep_screen_off = false;
+                            s_night_lite_req = false;
+                            if (s_ui_task_h != NULL) {
+                                xTaskNotifyGive(s_ui_task_h);
+                            }
+                            ESP_LOGI(TAG, "手动关网保持中：白天不自动开 WiFi（WIFION 恢复）");
+                        }
+                    } else {
+                        s_night_idle = false;
+                        s_sleep_screen_off = false;
+                        s_night_lite_req = false;
+                        s_morning_lite = false;
+                        night_lite_wake_set(0);
+                        if (s_ui_task_h != NULL) {
+                            xTaskNotifyGive(s_ui_task_h);
+                        }
+                        wifi_sta_power(true);
+                        ESP_LOGW(TAG, "06:00 到了：重新打开 WiFi，等联网后自动认证");
+                        app_evt_add(APP_EVT_NET_ON, 0);
+                        set_state(ST_WIFI, "早上开网");
+                    }
+                }
+                /* 06:00~08:30：低亮 10% 只显示 HH:MM；08:30 后恢复 */
+                if (morning != s_morning_lite) {
+                    s_morning_lite = morning;
+                    if (s_ui_task_h != NULL) {
+                        xTaskNotifyGive(s_ui_task_h);
+                    }
+                    ESP_LOGW(TAG, "%s", morning
+                             ? "06:00~08:30 早间低亮：背光 10%，只显示时间"
+                             : "08:30 到了：退出早间低亮，恢复正常显示");
                 }
 
                 /* 6 点这一段等联网对时（天气交给 8 点那次），一夜只做一次 */
@@ -4941,22 +5206,6 @@ static void night_wifi_task(void *arg)
                     ESP_LOGI(TAG, "早上 6 点：只对时，天气交给 8 点那次");
                     /* 天气改成每天 8 点全量拉，这里不再重复请求 */
                 }
-            } else {
-                /* 22:00~06:00 一律关 WiFi（插着电也一样）：
-                   这个时段路由器基本都是关的，开着只会一直刷 reason=201，
-                   既费电又刷满日志。想夜里也保持在线就别用自动登录场景。 */
-                if (!s_night_idle) {
-                    s_night_idle = true;
-                    s_night_lite_req = true;       /* 关 WiFi 的同时切到极简时钟 */
-                    if (s_ui_task_h != NULL) {
-                        xTaskNotifyGive(s_ui_task_h);   /* 立刻进极简，别等 5 秒 */
-                    }
-                    wifi_sta_power(false);
-                    set_state(ST_NOWIFI, "夜间休眠");
-                    ESP_LOGW(TAG, "22:00~06:00 省电：已关闭 WiFi，屏幕只显示时间");
-                }
-
-                morning_sync_done = false;
             }
         }
         vTaskDelay(pdMS_TO_TICKS(20 * 1000));
@@ -5416,6 +5665,12 @@ void app_main(void)
         /* 夜间省电：WiFi 关着，主循环先歇着，别去探测/重连。
            但重启请求得处理，不然网页点了"重启"要等到早上 7 点 */
         if (s_night_idle) {
+            /* 夜间任务可能趁主循环执行到一半时把 s_night_idle 翻成 true，
+               本轮后续的 set_state(ST_ERROR, ...) 会覆盖掉"夜间休眠"。
+               这里每轮兜底纠正，确保状态页/串口/网页都显示"睡眠模式"。 */
+            if (s_state != ST_NIGHT) {
+                set_state(ST_NIGHT, "夜间休眠");
+            }
             uint32_t night_acts = app_state_take_actions();
             if (night_acts & APP_ACT_REBOOT) {
                 ESP_LOGW(TAG, "夜间收到重启请求");
@@ -5430,8 +5685,10 @@ void app_main(void)
             }
             /* 夜间 WiFi 本来就是固件主动关的，别在早上开网后误报一次掉线统计 */
             was_connected = false;
-            /* 夜间屏幕 30 秒才刷一次，主循环也没必要 5 秒醒一次 */
-            vTaskDelay(pdMS_TO_TICKS(30000));
+            /* 夜间屏幕 30 秒才刷一次，但必须能被 WIFION 立刻唤醒。 */
+            for (int i = 0; i < 60 && s_night_idle; i++) {
+                vTaskDelay(pdMS_TO_TICKS(500));
+            }
             continue;
         }
 
@@ -5724,17 +5981,21 @@ void app_main(void)
         }
 
         /* 按时间看门狗：只要"有 IP 但连续 N 分钟探测不成功"就动手，
-           不再依赖探测返回的具体类型（以前卡在"检测中"就不会触发） */
+           不再依赖探测返回的具体类型（以前卡在"检测中"就不会触发）。
+           N 从 3 分钟放宽到 10 分钟（DNS 连败时 15 分钟）：WiFi稳定性-BUG报告
+           里的 W-2 实测证明，3 分钟会把 DNS/外网抖动误判成 WiFi 故障，
+           重连风暴反而触发 AP 限流（reason=2/4/203）。 */
         {
             int64_t nowm = esp_timer_get_time() / 1000;
             if (s_last_ok_probe_ms == 0) {
                 s_last_ok_probe_ms = nowm;
             }
             int64_t no_ok_ms = nowm - s_last_ok_probe_ms;
-            if (wifi_sta_ip()[0] != '\0' && no_ok_ms > 3 * 60 * 1000) {
-                ESP_LOGE(TAG, "已 %lld 秒没有探测成功，主动重连 WiFi",
-                         (long long) (no_ok_ms / 1000));
-                s_last_ok_probe_ms = nowm;      /* 再来一轮 3 分钟 */
+            int64_t limit_ms = (s_dns_fail_n > 0 ? 15 : 10) * 60 * 1000;
+            if (wifi_sta_ip()[0] != '\0' && no_ok_ms > limit_ms) {
+                ESP_LOGE(TAG, "已 %lld 秒没有探测成功，主动重连 WiFi（阈值 %d 分钟）",
+                         (long long) (no_ok_ms / 1000), (int) (limit_ms / 60000));
+                s_last_ok_probe_ms = nowm;      /* 再来一轮 */
                 s_stuck_cnt++;
                 /* 只重连，不重启：
                    重启会让板子陷入"刚连上又重启"的循环，反而永远连不上。 */
@@ -5970,7 +6231,7 @@ void app_main(void)
                     }
                 }
             }
-            vTaskDelay(pdMS_TO_TICKS(check_interval_s() * 1000));
+            sleep_check_interval();
             continue;
         }
 
@@ -6031,14 +6292,14 @@ void app_main(void)
         if (!in_daily_login_window() && !s_force_auth) {
             s_hold_state = true;
             set_state(ST_ERROR, "非认证时段");
-            vTaskDelay(pdMS_TO_TICKS(check_interval_s() * 1000));
+            sleep_check_interval();
             continue;
         }
         if (login_backoff_active()) {
             /* 退避中：只显示状态，不再提交，等退避时间到 */
             s_hold_state = true;
             set_state(ST_ERROR, "登录失败，退避中");
-            vTaskDelay(pdMS_TO_TICKS(check_interval_s() * 1000));
+            sleep_check_interval();
             continue;
         }
         set_state(ST_LOGIN, w.wlan_ac_ip);
@@ -6066,7 +6327,7 @@ void app_main(void)
             s_hold_state = false;
             set_state(ST_ONLINE, wifi_sta_ip());
             time_weather_refresh();     /* 刚联网，顺手更新天气 */
-            vTaskDelay(pdMS_TO_TICKS(check_interval_s() * 1000));
+            sleep_check_interval();
         } else {
             fail_streak++;
             s_was_online = false;

@@ -11,6 +11,11 @@
 #include "esp_app_desc.h"
 #include "esp_heap_caps.h"
 #include "esp_ota_ops.h"
+#include "esp_flash.h"
+#include "esp_partition.h"
+#include "esp_chip_info.h"
+#include "sdkconfig.h"
+#include "nvs.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "cJSON.h"
@@ -278,11 +283,23 @@ static esp_err_t set_post(httpd_req_t *req)
 
     cJSON *it = NULL;
     cJSON_ArrayForEach(it, j) {
-        if (!cJSON_IsString(it) || it->string == NULL) {
+        if (it->string == NULL) {
+            continue;
+        }
+        /* 旧代码只收字符串，高级 JSON 里写成数字（"brightness":80）会被静默丢掉；
+           现在数字也接受，转成文本后走同一套分支。 */
+        if (!cJSON_IsString(it) && !cJSON_IsNumber(it)) {
             continue;
         }
         const char *k = it->string;
-        const char *v = it->valuestring;
+        char numbuf[32];
+        const char *v;
+        if (cJSON_IsString(it) && it->valuestring != NULL) {
+            v = it->valuestring;
+        } else {
+            snprintf(numbuf, sizeof(numbuf), "%g", it->valuedouble);
+            v = numbuf;
+        }
 #define EQ(x) (strcmp(k, x) == 0)
         if (EQ("ssid") || EQ("wifi_pass") || EQ("user") || EQ("portal_pass")) {
             if (EQ("ssid"))          snprintf(cfg.wifi_ssid, sizeof(cfg.wifi_ssid), "%s", v);
@@ -355,7 +372,11 @@ static esp_err_t set_post(httpd_req_t *req)
             cfg.esl_opts_valid = 1;    /* 关键：置位才会持久生效，否则重启回退默认 */
             esl_changed = true;
         } else if (EQ("esl_text")) {
+            /* 只有 esl_text 会写入短字段，而读取走的是长字段（esl_text_long），
+               所以网页改文字一直"保存了但没生效"。两个都写，并置位长字段。 */
             snprintf(cfg.esl_text, sizeof(cfg.esl_text), "%s", v);
+            snprintf(cfg.esl_text_long, sizeof(cfg.esl_text_long), "%s", v);
+            cfg.esl_text_long_valid = 1;
             esl_changed = true;
         } else if (EQ("probe_sec")) {
             cfg.probe_sec = (uint16_t) atoi(v);
@@ -448,7 +469,7 @@ static esp_err_t set_post(httpd_req_t *req)
 }
 
 /* /api/shot：240x240 RGB565 原始帧（小端） */
-static esp_err_t shot_get(httpd_req_t *req)
+static esp_err_t __attribute__((unused)) shot_get(httpd_req_t *req)
 {
     const uint16_t *fb = bsp_display_framebuffer();
     if (fb == NULL) {
@@ -524,7 +545,7 @@ static esp_err_t log_get(httpd_req_t *req)
 }
 
 /* /api/ota：body = yingwang.bin */
-static esp_err_t ota_post(httpd_req_t *req)
+static esp_err_t __attribute__((unused)) ota_post(httpd_req_t *req)
 {
     const esp_partition_t *part = esp_ota_get_next_update_partition(NULL);
     if (part == NULL) {
@@ -586,6 +607,90 @@ static esp_err_t ota_post(httpd_req_t *req)
     return ESP_OK;
 }
 
+/* /api/perf：内存 / 储存 / MCU / WiFi 信号。
+   只做只读采样，不做截屏、OTA、文件上传等高负载操作。 */
+static esp_err_t perf_get(httpd_req_t *req)
+{
+    cJSON *root = cJSON_CreateObject();
+    if (root == NULL) {
+        return httpd_resp_send_500(req);
+    }
+    cJSON_AddBoolToObject(root, "ok", true);
+    cJSON_AddNumberToObject(root, "uptime", (double) app_state_uptime_s());
+
+    /* ---- 内部 RAM / PSRAM ---- */
+    cJSON_AddNumberToObject(root, "heap_free",
+                            (double) heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+    cJSON_AddNumberToObject(root, "heap_min",
+                            (double) heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
+    cJSON_AddNumberToObject(root, "heap_largest",
+                            (double) heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    cJSON_AddNumberToObject(root, "heap_total",
+                            (double) heap_caps_get_total_size(MALLOC_CAP_INTERNAL));
+    cJSON_AddNumberToObject(root, "psram_free",
+                            (double) heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+    cJSON_AddNumberToObject(root, "psram_total",
+                            (double) heap_caps_get_total_size(MALLOC_CAP_SPIRAM));
+
+    /* ---- Flash / 分区 / NVS ---- */
+    uint32_t flash_sz = 0;
+    esp_flash_get_size(NULL, &flash_sz);
+    cJSON_AddNumberToObject(root, "flash_size", (double) flash_sz);
+    const esp_partition_t *run = esp_ota_get_running_partition();
+    cJSON_AddNumberToObject(root, "app_part_size", run ? (double) run->size : 0);
+    nvs_stats_t ns;
+    if (nvs_get_stats(NULL, &ns) == ESP_OK) {
+        cJSON_AddNumberToObject(root, "nvs_used", (double) ns.used_entries);
+        cJSON_AddNumberToObject(root, "nvs_free", (double) ns.free_entries);
+        cJSON_AddNumberToObject(root, "nvs_total", (double) ns.total_entries);
+    }
+
+    /* ---- MCU ---- */
+    esp_chip_info_t ci;
+    esp_chip_info(&ci);
+    cJSON_AddStringToObject(root, "chip", "ESP32-S3");
+    cJSON_AddNumberToObject(root, "cores", ci.cores);
+    cJSON_AddNumberToObject(root, "rev", (double) ci.revision);
+    cJSON_AddNumberToObject(root, "cpu_mhz", (double) CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ);
+
+    /* ---- 任务 CPU / 栈 ---- */
+    static TaskStatus_t ts[24];
+    UBaseType_t nt = uxTaskGetSystemState(ts, 24, NULL);
+    uint64_t total_run = 0;
+    for (UBaseType_t i = 0; i < nt; i++) {
+        total_run += ts[i].ulRunTimeCounter;
+    }
+    cJSON *tasks = cJSON_AddArrayToObject(root, "tasks");
+    for (UBaseType_t i = 0; i < nt; i++) {
+        cJSON *t = cJSON_CreateObject();
+        cJSON_AddStringToObject(t, "name", ts[i].pcTaskName ? ts[i].pcTaskName : "?");
+        cJSON_AddNumberToObject(t, "cpu",
+                                total_run ? (double) (ts[i].ulRunTimeCounter * 100.0 / total_run) : 0);
+        cJSON_AddNumberToObject(t, "stack", (double) ts[i].usStackHighWaterMark);
+        cJSON_AddItemToArray(tasks, t);
+    }
+
+    /* ---- WiFi ---- */
+    bool conn = wifi_sta_connected();
+    cJSON_AddBoolToObject(root, "connected", conn);
+    cJSON_AddNumberToObject(root, "rssi", conn ? wifi_sta_rssi() : 0);
+    cJSON_AddStringToObject(root, "ssid", conn ? wifi_sta_ssid() : "");
+    cJSON_AddStringToObject(root, "ip", conn ? wifi_sta_ip() : "");
+    cJSON_AddNumberToObject(root, "last_reason", (double) wifi_sta_last_reason());
+    cJSON_AddNumberToObject(root, "fail_streak", (double) wifi_sta_fail_streak());
+
+    char *out = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (out == NULL) {
+        return httpd_resp_send_500(req);
+    }
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    esp_err_t e = httpd_resp_send(req, out, HTTPD_RESP_USE_STRLEN);
+    cJSON_free(out);
+    return e;
+}
+
 esp_err_t webui_start(void)
 {
     if (s_srv != NULL) {
@@ -593,8 +698,8 @@ esp_err_t webui_start(void)
     }
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.max_uri_handlers = 8;
-    cfg.max_open_sockets = 12;      /* 允许多连接/轮询，避免连接耗尽 */
-    cfg.backlog_conn = 12;
+    cfg.max_open_sockets = 2;       /* 网页只需 1~2 路；极端并发下宁可拒绝，也不能耗尽内部 RAM */
+    cfg.backlog_conn = 2;
     cfg.lru_purge_enable = true;    /* 连接满时回收最久未用，防卡死 */
     cfg.keep_alive_enable = true;   /* 复用连接，减少 TIME_WAIT/重连 */
     cfg.keep_alive_idle = 8;
@@ -609,16 +714,14 @@ esp_err_t webui_start(void)
     }
     const httpd_uri_t u_root = { .uri = "/", .method = HTTP_GET, .handler = root_get };
     const httpd_uri_t u_state = { .uri = "/api/state", .method = HTTP_GET, .handler = state_get };
+    const httpd_uri_t u_perf = { .uri = "/api/perf", .method = HTTP_GET, .handler = perf_get };
     const httpd_uri_t u_set = { .uri = "/api/set", .method = HTTP_POST, .handler = set_post };
-    const httpd_uri_t u_shot = { .uri = "/api/shot", .method = HTTP_GET, .handler = shot_get };
-    const httpd_uri_t u_ota = { .uri = "/api/ota", .method = HTTP_POST, .handler = ota_post };
     const httpd_uri_t u_cmd = { .uri = "/api/cmd", .method = HTTP_POST, .handler = cmd_post };
     const httpd_uri_t u_log = { .uri = "/api/log", .method = HTTP_GET, .handler = log_get };
     httpd_register_uri_handler(s_srv, &u_root);
     httpd_register_uri_handler(s_srv, &u_state);
+    httpd_register_uri_handler(s_srv, &u_perf);
     httpd_register_uri_handler(s_srv, &u_set);
-    httpd_register_uri_handler(s_srv, &u_shot);
-    httpd_register_uri_handler(s_srv, &u_ota);
     httpd_register_uri_handler(s_srv, &u_cmd);
     httpd_register_uri_handler(s_srv, &u_log);
     ESP_LOGI(TAG, "网页服务已启动：http://<板子IP>/");

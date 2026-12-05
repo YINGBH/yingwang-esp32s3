@@ -15,6 +15,10 @@ extern "C" {
 
 /** 初始化并开始连接，非阻塞。 */
 esp_err_t wifi_sta_start(const char *ssid, const char *password);
+
+/** 仅初始化 WiFi 驱动（分配 netif、esp_wifi_init/start），但暂不发起连接。
+ *  用于夜间开机：跳过联网直接睡眠，之后 wifi_sta_power(true) 再真正连。 */
+esp_err_t wifi_sta_start_no_connect(const char *ssid, const char *password);
 void wifi_sta_set_static_ip(const char *ip);
 esp_err_t wifi_sta_set_mac(const char *macstr);
 
@@ -25,6 +29,10 @@ void wifi_sta_set_rate_1m(bool on);
 void wifi_sta_force_reconnect(void);
 /** 硬重启：disconnect → stop → start → connect */
 void wifi_sta_hard_restart(void);
+/** 彻底重启 WiFi 驱动：disconnect → stop → deinit → init → start → connect。
+ *  比 hard_restart 多走一次 esp_wifi_deinit/init，用于驱动卡死、反复 reason=2/203
+ *  且普通重连无效的情况。异步执行，不阻塞调用者。 */
+void wifi_sta_full_restart(void);
 /** 夜间休眠：true=打开 WiFi，false=关掉 */
 void wifi_sta_power(bool on);
 
@@ -81,11 +89,16 @@ int8_t wifi_sta_target_rssi(const char *ssid);
 /** 主动扫描全部 AP：内部临时暂停自动重连，扫完自动恢复连接。
  *  out/max 为结果缓冲；*total 返回扫到的总数（可能 > max）。返回 ESP_OK 表示扫描成功。 */
 esp_err_t wifi_sta_scan_all(wifi_ap_record_t *out, uint16_t max, uint16_t *total);
+/** 是否正在执行主动扫描（主循环据此避免同时重连，防止互相打断） */
+bool wifi_sta_scanning(void);
 
 /** 最近一次断连的 reason 码（0 = 一直连着，-1 = 还没断过）。
  *  reason=201 才代表 NO_AP_FOUND（真的不在附近）；
  *  203/204/15/8 都是"AP 在附近但没连上"。 */
 int wifi_sta_last_reason(void);
+
+/** 连续失败次数（reason=15 握手超时等场景用于触发驱动彻底重启） */
+int wifi_sta_fail_streak(void);
 
 #ifdef __cplusplus
 }

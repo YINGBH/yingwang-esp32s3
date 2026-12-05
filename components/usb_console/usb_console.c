@@ -18,6 +18,8 @@ void ui_unfreeze(void);
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <time.h>
+#include <sys/time.h>
 
 #include "cJSON.h"
 #include "esp_heap_caps.h"
@@ -38,6 +40,7 @@ bool app_alarm_get(int idx, int *hour, int *min, int *mask, bool *en);
 void ext_set_tick(bool on);
 void app_set_mac(const char *macstr);
 void app_force_auth(void);
+void app_force_login_full(void);
 void app_reset_esl_push(void);
 void app_wifi_night(bool on);
 void app_set_rotation(int deg);
@@ -259,6 +262,9 @@ static void send_status(void)
 
     cJSON *c = cJSON_AddObjectToObject(root, "cfg");
     cJSON_AddStringToObject(c, "ssid", cfg.wifi_ssid);
+    cJSON_AddNumberToObject(c, "wifi_pass_len", (double) strlen(cfg.wifi_pass));   /* 只报长度，不泄露密码 */
+    { unsigned ps = 0; for (const char *q = cfg.wifi_pass; *q; q++) ps += (unsigned char) *q;
+      cJSON_AddNumberToObject(c, "wifi_pass_sum", (double) ps); }
     cJSON_AddStringToObject(c, "user", cfg.user);
     cJSON_AddStringToObject(c, "city", cfg.city);
     cJSON_AddStringToObject(c, "static_ip", cfg.static_ip);
@@ -754,7 +760,15 @@ static void logout_task(void *arg)
 {
     (void) arg;
     char m[PORTAL_MAX_MSG] = {0};
-    portal_login_t r = portal_logout(portal_last_wlan(), m, sizeof(m));
+    portal_login_t r;
+    if (!portal_api_trylock()) {
+        bg_reply("{\"logout\":-9,\"msg\":\"busy\"}\n");
+        s_logout_busy = false;
+        vTaskDelete(NULL);
+        return;
+    }
+    r = portal_logout(portal_last_wlan(), m, sizeof(m));
+    portal_api_unlock();
     bg_reply("{\"logout\":%d,\"msg\":\"%s\"}\n", (int) r, m);
     s_logout_busy = false;
     vTaskDelete(NULL);
@@ -934,6 +948,21 @@ static void cli_task(void *arg)
             }
             printf("\n@END\n");
             fflush(stdout);
+        } else if (strncmp(line, "TIMESET ", 8) == 0) {
+            /* 调试/校时：TIMESET <unix秒>，用于 RTC 被测试改乱后恢复 */
+            time_t t = (time_t) strtoll(line + 8, NULL, 10);
+            if (t > 1600000000L) {
+                struct timeval tv = { .tv_sec = t, .tv_usec = 0 };
+                if (settimeofday(&tv, NULL) == 0) {
+                    reply_ok();
+                } else {
+                    printf("@ERR settimeofday\n");
+                    fflush(stdout);
+                }
+            } else {
+                printf("@ERR bad time\n");
+                fflush(stdout);
+            }
         } else if (strcmp(line, "WXREFRESH") == 0) {
             time_weather_force_refresh();
             reply_ok();
@@ -1011,6 +1040,9 @@ static void cli_task(void *arg)
         } else if (strcmp(line, "WIFIHARD") == 0) {
             wifi_sta_hard_restart();
             reply_ok();
+        } else if (strcmp(line, "WIFIFULL") == 0) {
+            wifi_sta_full_restart();
+            reply_ok();
         } else if (strcmp(line, "WIFIOFF") == 0) {
             app_wifi_night(true);
             reply_ok();
@@ -1023,6 +1055,9 @@ static void cli_task(void *arg)
         } else if (strcmp(line, "AUTH") == 0) {
             app_force_auth();
             reply_ok();
+        } else if (strcmp(line, "AUTHFULL") == 0) {
+            app_force_login_full();
+            reply_ok();
 
         } else if (strcmp(line, "PORTALHTML") == 0) {
             const char *body = NULL;
@@ -1033,6 +1068,18 @@ static void cli_task(void *arg)
                 printf("@HTML %u\n", (unsigned) blen);
                 fwrite(body, 1, blen, stdout);
                 printf("\n@HTMLEND\n");
+            }
+            fflush(stdout);
+        } else if (strncmp(line, "HTTPGET ", 8) == 0) {
+            static char gb[8192];
+            size_t n = portal_debug_get(line + 8, gb, sizeof(gb) - 1);
+            if (n == 0) {
+                reply_err("http");
+            } else {
+                gb[n] = '\0';
+                printf("@HTTP %u\n", (unsigned) n);
+                fwrite(gb, 1, n, stdout);
+                printf("\n@HTTPEND\n");
             }
             fflush(stdout);
         } else if (strcmp(line, "MICRAW") == 0) {
@@ -1328,9 +1375,21 @@ static void cli_task(void *arg)
         } else if (strcmp(line, "CAPTCHA") == 0) {
             char code[8] = {0};
             float conf[4] = {0};
-            int rc = portal_captcha_test(code, sizeof(code), conf);
+            int rc;
+            if (!portal_api_trylock()) {
+                printf("@{\"ok\":false,\"err\":\"busy\"}\n");
+                fflush(stdout);
+                continue;
+            }
+            rc = portal_captcha_test(code, sizeof(code), conf);
+            portal_api_unlock();
             printf("@{\"ok\":%s,\"code\":\"%s\",\"conf\":[%.2f,%.2f,%.2f,%.2f]}\n",
                    rc == 0 ? "true" : "false", code, conf[0], conf[1], conf[2], conf[3]);
+            fflush(stdout);
+        } else if (strcmp(line, "MDLRELOAD") == 0) {
+            /* 重载 storage 分区的验证码模型（换模型后不用重启） */
+            esp_err_t e = captcha_model_reload();
+            printf("@{\"ok\":%s}\n", e == ESP_OK ? "true" : "false");
             fflush(stdout);
         } else if (strcmp(line, "WEBSRV 1") == 0) {
             if (webui_start() == ESP_OK) { reply_ok(); } else { reply_err("webfail"); }
@@ -1524,5 +1583,5 @@ void usb_console_init(void)
     if (s_shot_guard == NULL) {
         esp_timer_create(&guard_args, &s_shot_guard);
     }
-    xTaskCreate(cli_task, "usbcli", 8192, NULL, 2, NULL);   /* fetch_captcha 的 4KB 局部缓冲要够 */
+    xTaskCreate(cli_task, "usbcli", 12288, NULL, 2, NULL);   /* CAPTCHA 深层 HTTP/解码路径实测只剩 424B，留足余量 */
 }

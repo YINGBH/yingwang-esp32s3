@@ -245,7 +245,7 @@ static esp_err_t http_get(const char *url, char **out, int *out_len)
         .timeout_ms = 8000,
         .crt_bundle_attach = esp_crt_bundle_attach,
         .buffer_size = 1024,
-            .keep_alive_enable = true,
+        .keep_alive_enable = true,
         .keep_alive_idle = 10,
         .keep_alive_interval = 5,
         .keep_alive_count = 3,
@@ -254,51 +254,52 @@ static esp_err_t http_get(const char *url, char **out, int *out_len)
     esp_http_client_handle_t cli = esp_http_client_init(&cfg);
     if (cli == NULL) return ESP_FAIL;
 
-    /* TLS 握手发生在 open 里，只锁这一段（没有中途 return，天然不会漏解锁） */
+    /* 整个请求（握手 + 读 body + cleanup）都放在 TLS 锁内。
+       CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN=16KB，一个会话就要一大块内部 RAM；
+       原来只锁握手，读 body 时若和天气的 TLS 会话重叠，很容易把内部 RAM
+       顶爆（EAGAIN / 请求失败）。日历 7 天才拉一次，多占一会儿锁无妨。 */
     time_weather_tls_lock();
+
     esp_err_t err = esp_http_client_open(cli, 0);
+    int status = 0;
+    char *buf = NULL;
+    int total = 0;
     if (err == ESP_OK) {
         esp_http_client_fetch_headers(cli);
+        status = esp_http_client_get_status_code(cli);
+        if (status != 200) {
+            ESP_LOGW(TAG, "HTTP %d", status);
+            err = ESP_FAIL;
+        }
+    } else {
+        ESP_LOGW(TAG, "连接失败: %s", esp_err_to_name(err));
     }
+    if (err == ESP_OK) {
+        buf = malloc(CAL_HTTP_MAX);
+        if (buf == NULL) {
+            err = ESP_ERR_NO_MEM;
+        }
+    }
+    if (err == ESP_OK) {
+        while (total < CAL_HTTP_MAX - 1) {
+            int n = esp_http_client_read(cli, buf + total, CAL_HTTP_MAX - 1 - total);
+            if (n <= 0) break;
+            total += n;
+        }
+        buf[total] = '\0';
+        if (total == 0) {
+            err = ESP_FAIL;
+        }
+    }
+
+    esp_http_client_close(cli);
+    esp_http_client_cleanup(cli);       /* 先释放 TLS 上下文，再解锁 */
     time_weather_tls_unlock();
 
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "连接失败: %s", esp_err_to_name(err));
-        esp_http_client_cleanup(cli);
+        free(buf);
         return err;
     }
-
-    int status = esp_http_client_get_status_code(cli);
-    if (status != 200) {
-        ESP_LOGW(TAG, "HTTP %d", status);
-        esp_http_client_close(cli);
-        esp_http_client_cleanup(cli);
-    return ESP_FAIL;
-    }
-
-    char *buf = malloc(CAL_HTTP_MAX);
-    if (buf == NULL) {
-        esp_http_client_close(cli);
-        esp_http_client_cleanup(cli);
-        return ESP_ERR_NO_MEM;
-    }
-
-    int total = 0;
-    while (total < CAL_HTTP_MAX - 1) {
-        int n = esp_http_client_read(cli, buf + total, CAL_HTTP_MAX - 1 - total);
-        if (n <= 0) break;
-        total += n;
-    }
-    buf[total] = '\0';
-
-    esp_http_client_close(cli);
-    esp_http_client_cleanup(cli);
-
-    if (total == 0) {
-        free(buf);
-    return ESP_FAIL;
-    }
-
     *out = buf;
     *out_len = total;
     return ESP_OK;

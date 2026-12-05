@@ -20,6 +20,7 @@
 #define COLOR_GRAY    0x8410
 #define COLOR_DARK    0x2104
 #define COLOR_BG      0x1082
+#define COLOR_SLEEP   0xB4FB   /* 睡眠模式：柔和的淡紫 */
 
 /* ---------------- 主题 ----------------
    参考 ESPHome/LVGL 的做法：界面只引用语义角色，不写死色值，

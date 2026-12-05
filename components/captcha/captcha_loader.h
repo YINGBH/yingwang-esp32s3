@@ -22,7 +22,8 @@
 
 /* 从 storage 分区映射模型；只用一次，重复调用直接返回上次结果 */
 esp_err_t captcha_model_load(void);
-
+/* 重新加载模型（热更换 storage 分区内容后调用，不必重启） */
+esp_err_t captcha_model_reload(void);
 /* 模型信息（给界面显示用） */
 typedef struct {
     bool     ready;      /* 模型加载成功 */

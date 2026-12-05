@@ -52,6 +52,11 @@ typedef enum {
  */
 portal_probe_t portal_probe(portal_wlan_t *out);
 
+/** 串口等"非主循环"的调用方：尝试占用门户（不阻塞），成功返回 true，
+    用完必须调用 portal_api_unlock()。拿不到（主循环正在探测/登录）返回 false。 */
+bool portal_api_trylock(void);
+void portal_api_unlock(void);
+
 /** 登录前刷新门户参数（拿不到就返回 false） */
 bool portal_refresh_params(portal_wlan_t *out);
 
@@ -63,6 +68,9 @@ bool portal_take_dns_failed(void);
 
 /** 最后一次登录响应原文（调试导出用） */
 size_t portal_last_reply(const char **out);
+
+/** 调试：GET 任意门户 URL（如 script.js），返回正文长度；0=失败 */
+size_t portal_debug_get(const char *url, char *out, size_t cap);
 
 /** 关闭探测用的 Keep-Alive 连接 */
 void portal_keepalive_close(void);
@@ -82,6 +90,12 @@ int portal_open_index(const portal_wlan_t *w);
 portal_login_t portal_login(const char *user, const char *password,
                             const portal_wlan_t *w,
                             char *msg, size_t msg_len);
+
+/** 直接走门户强制登录（顶号）接口，不取验证码、不提交普通登录。
+    用于已经确认账号在线的场景，可把认证耗时压到 10 秒内。 */
+portal_login_t portal_force_login(const char *user, const char *password,
+                                  const portal_wlan_t *w,
+                                  char *msg, size_t msg_len);
 
 /* ── 验证码回调（可选）───────────────────────────────
  *

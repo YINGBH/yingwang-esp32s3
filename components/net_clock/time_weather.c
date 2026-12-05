@@ -171,7 +171,7 @@ static bool fetch_weather(void)
         .url = url,
         .event_handler = http_event,
         .user_data = resp,
-        .timeout_ms = 15000,  /* 8 秒偶尔不够（EAGAIN），放宽到 15 秒 */
+        .timeout_ms = 3500,  /* 单次请求限 3.5 秒；两次请求 + 重试总预算控制在 10 秒内 */
         /* 同一主机连续请求复用连接，少做一次 TLS 握手 */
         .keep_alive_enable = true,
         .keep_alive_idle = 10,
@@ -256,13 +256,15 @@ static bool fetch_weather(void)
         }
         /* sunrise/sunset 形如 "2026-10-31T06:42"，只取时分 */
         if (cJSON_IsArray(rise) && cJSON_GetArraySize(rise) > 0) {
-            const char *t = cJSON_GetArrayItem(rise, 0)->valuestring;
+            cJSON *it0 = cJSON_GetArrayItem(rise, 0);
+            const char *t = it0 ? it0->valuestring : NULL;
             if (t != NULL && strlen(t) >= 16) {
                 snprintf(s_tw.sunrise, sizeof(s_tw.sunrise), "%.5s", t + 11);
             }
         }
         if (cJSON_IsArray(set) && cJSON_GetArraySize(set) > 0) {
-            const char *t = cJSON_GetArrayItem(set, 0)->valuestring;
+            cJSON *it0 = cJSON_GetArrayItem(set, 0);
+            const char *t = it0 ? it0->valuestring : NULL;
             if (t != NULL && strlen(t) >= 16) {
                 snprintf(s_tw.sunset, sizeof(s_tw.sunset), "%.5s", t + 11);
             }
@@ -298,7 +300,7 @@ static bool fetch_air(void)
         .url = url,
         .event_handler = air_event,
         .user_data = resp,
-        .timeout_ms = 15000,  /* 8 秒偶尔不够（EAGAIN），放宽到 15 秒 */
+        .timeout_ms = 3500,  /* 单次请求限 3.5 秒；两次请求 + 重试总预算控制在 10 秒内 */
         /* 同一主机连续请求复用连接，少做一次 TLS 握手 */
         .keep_alive_enable = true,
         .keep_alive_idle = 10,
@@ -359,6 +361,9 @@ static void sync_time(void)
 {
     esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
     esp_sntp_setservername(0, "ntp.aliyun.com");
+    esp_sntp_setservername(1, "cn.pool.ntp.org");
+    esp_sntp_setservername(2, "time.windows.com");
+    esp_sntp_setservername(3, "ntp.tencent.com");
     esp_sntp_set_time_sync_notification_cb(sntp_sync_cb);
     esp_sntp_init();
 
@@ -408,8 +413,20 @@ static void sync_time(void)
 #define WX_NS  "wx"
 #define WX_KEY "last"
 
+/* 天气 NVS 写入节流：WXREFRESH 在高强度压测里每 30 轮一次，
+   每次 nvs_commit 都可能擦写 flash，实测容易在 150/300 轮附近触发
+   interrupt watchdog。天气数据 15 分钟内基本不变，没必要频繁落盘。 */
+#define WX_SAVE_MIN_MS (15LL * 60 * 1000)
+static int64_t s_wx_last_save_ms = 0;
+
 static void weather_save_nvs(void)
 {
+    int64_t now_ms = esp_timer_get_time() / 1000;
+    if (s_wx_last_save_ms != 0 && now_ms - s_wx_last_save_ms < WX_SAVE_MIN_MS) {
+        return;
+    }
+    s_wx_last_save_ms = now_ms;
+
     nvs_handle_t h;
     if (nvs_open(WX_NS, NVS_READWRITE, &h) != ESP_OK) {
         return;
@@ -584,16 +601,25 @@ static void clock_task(void *arg)
 
         if (due) {
             first = false;
+            int64_t refresh_t0 = esp_timer_get_time() / 1000;
+            int64_t deadline = refresh_t0 + 9000;   /* 总刷新时间硬上限 9 秒 */
             s_tw.fetching = true;
             bool ok = fetch_weather();
-            if (!ok) {
-                /* DNS 可能返回多个 IP，第一次连到不通的那个很正常：立刻再试一次 */
-                vTaskDelay(pdMS_TO_TICKS(1500));
+            if (!ok && (esp_timer_get_time() / 1000) < deadline - 3500) {
+                /* DNS 可能返回多个 IP，第一次连不通时只留一次快速重试 */
+                vTaskDelay(pdMS_TO_TICKS(300));
                 ok = fetch_weather();
             }
-            /* 空气质量是另一个接口，单独拉一次（失败不影响天气） */
-            fetch_air();
+            /* 空气质量是另一个接口，时间不够就跳过，避免拖过 10 秒 */
+            if ((esp_timer_get_time() / 1000) < deadline - 3000) {
+                fetch_air();
+            } else {
+                ESP_LOGW(TAG, "天气刷新预算不足，跳过空气质量请求");
+            }
             s_tw.fetching = false;
+            ESP_LOGI(TAG, "天气刷新耗时 %lld ms -> %s",
+                     (long long) ((esp_timer_get_time() / 1000) - refresh_t0),
+                     ok ? "成功" : "失败");
 
             if (s_manual_state == 1) {
                 s_manual_state = ok ? 2 : 3;

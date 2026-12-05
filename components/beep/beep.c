@@ -351,7 +351,12 @@ void beep_play_pcm(const int16_t *pcm, int samples)
             ESP_LOGD(TAG, "PCM I2S 写入失败: %s", esp_err_to_name(werr));
             break;
         }
-        done += n;
+        /* 短写（超时只写出一部分）不能按 n 前进，否则后面样本错位/丢失 */
+        int wrote = (int) (w / 4);
+        if (wrote <= 0) {
+            break;
+        }
+        done += wrote;
     }
     release_i2s();                  /* BUG-22：只归还引用，不越权删通道 */
 }
