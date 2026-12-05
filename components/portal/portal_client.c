@@ -122,7 +122,7 @@ static void portal_defaults(void);   /* 定义在后面 */
 
 /* 把用户显式配置的站点参数覆盖到一份门户参数上。
    必须覆盖，而不能只在字段为空时补：板子可能接在别的路由器后面，
-   门户 302 里带的是路由器的 SSID（如 HUAWEI YING），直接提交会被
+   门户 302 里带的是路由器的 SSID（如 "Campus WiFi"），直接提交会被
    联通侧按“用户名或密码错误”拒绝；配置里的 CUCC-SXXY 才是校园网服务标识。
    登录、顶号、open_index、主动探测兜底都走这里，保证任何路径都用配置值。 */
 static void portal_apply_site_params(portal_wlan_t *w)
@@ -1360,7 +1360,7 @@ static int portal_open_index_fill(portal_wlan_t *w)
     /* 无论调用方传的是探测抓到的参数还是缓存，都先套上用户配置的站点值 */
     portal_apply_site_params(w);
     /* 最坏情况：门户地址 127 + 四个 47 字节参数 + 固定分隔符 ≈ 375，
-       但参数必须 URL 编码（SSID 常含空格，如 "HUAWEI YING"），
+       但参数必须 URL 编码（SSID 常含空格，如 "Home WiFi"），
        编码后最坏 3 倍，缓存必须留够。 */
     char url[PORTAL_BASE_MAX + 768];
     char q[640];
