@@ -7,9 +7,8 @@ import os
 
 from PIL import Image, ImageDraw
 
-W = r"C:\Users\31658\Documents\deepseek-harness\default-workspace"
-OUT = os.path.join(W, "yingwang-opensource", "components", "tracker_scan",
-                   "include", "type_icons.h")
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+OUT = os.path.join(ROOT, "components", "tracker_scan", "include", "type_icons.h")
 
 S = 20      # 最终 20x20
 K = 8       # 先画 160x160 再缩
