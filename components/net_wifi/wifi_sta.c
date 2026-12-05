@@ -780,6 +780,24 @@ void wifi_sta_set_static_ip(const char *ip)
 {
     snprintf(s_static_ip, sizeof(s_static_ip), "%s", ip ? ip : "");
     ESP_LOGI(TAG, "静态 IP: %s", s_static_ip[0] ? s_static_ip : "(DHCP)");
+
+    /* 运行时改地址要立刻落到 netif 上。
+       apply_static_ip__() 原来只在 wifi_sta_init() 里调一次，
+       于是 SET static_ip / 网页改 IP 之后，配置显示"已保存"，
+       实际连接还在用旧地址，必须重启才生效。 */
+    if (s_netif == NULL) {
+        return;
+    }
+    if (s_static_ip[0] == '\0') {
+        esp_err_t de = esp_netif_dhcpc_start(s_netif);   /* 切回 DHCP */
+        if (de != ESP_OK && de != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STARTED) {
+            ESP_LOGW(TAG, "恢复 DHCP 失败: %s", esp_err_to_name(de));
+        } else {
+            ESP_LOGI(TAG, "已切回 DHCP");
+        }
+        return;
+    }
+    apply_static_ip__();
 }
 
 /* 强制断开再连：状态页连按 3 次 BOOT 时用，
