@@ -25,18 +25,12 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "freertos/semphr.h"
 
 #include "pngle.h"
 #include "captcha_infer.h"
 #include "pwd_enc.h"
 
 static const char *TAG = "portal";
-static void url_append(char *dst, size_t cap, const char *key, const char *val);
-/* DNS 连续失败后的短期熔断：期间跳过域名探测，直接走门户 IP。
-   否则 getaddrinfo 每次可能阻塞 20s 以上，portal_probe 实测 72s，
-   界面长时间停在“失败/外网不通”。 */
-static int64_t s_dns_dead_until_ms = 0;
 
 /* 验证码回调：带屏的板子用来看一眼识别得对不对 */
 static portal_captcha_cb_t s_captcha_cb = NULL;
@@ -51,12 +45,6 @@ static portMUX_TYPE s_captcha_snap_lock = portMUX_INITIALIZER_UNLOCKED;
    代价只是多取约 8% 的图（取图免费，不消耗提交次数）。 */
 #define CAPTCHA_CONF_MIN 0.90f
 #define CAPTCHA_REROLL_MAX 6
-/* 一次 portal_login 的总时间预算 / 取码预算。
-   原来写 6.5s / 3.5s：门户慢一点（实测开门户页 2.4s + 取码 1s + 提交 2s）
-   就会在最后一轮前被掐断，表现为"怎么都登不上"。放宽到 12s / 5s，
-   仍留足上层 30 秒确认窗口。 */
-#define LOGIN_BUDGET_MS   12000
-#define CAPTCHA_BUDGET_MS 5000
 static void *s_captcha_user = NULL;
 
 void portal_set_captcha_callback(portal_captcha_cb_t cb, void *user)
@@ -77,7 +65,8 @@ void portal_set_captcha_callback(portal_captcha_cb_t cb, void *user)
 #define PORTAL_UA        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0"
 #define HTTP_TIMEOUT_MS  4000   /* 原 12 秒：4 个站点最坏 48 秒，屏幕一直卡"检测中" */
 
-#define BODY_CAP         4096
+#define BODY_CAP         8192   /* 门户首页 >4KB（实测 open_index 4056+字节），4096 会截断并导致
+                                   "Incomplete chunked data received" 刷屏；放大到 8KB */
 #define LOCATION_CAP     256
 #define COOKIE_CAP       384
 
@@ -120,25 +109,6 @@ static const char *site_ssid(void)
 
 static void portal_defaults(void);   /* 定义在后面 */
 
-/* 把用户显式配置的站点参数覆盖到一份门户参数上。
-   必须覆盖，而不能只在字段为空时补：板子可能接在别的路由器后面，
-   门户 302 里带的是路由器的 SSID（如 "Campus WiFi"），直接提交会被
-   联通侧按“用户名或密码错误”拒绝；配置里的 CUCC-SXXY 才是校园网服务标识。
-   登录、顶号、open_index、主动探测兜底都走这里，保证任何路径都用配置值。 */
-static void portal_apply_site_params(portal_wlan_t *w)
-{
-    if (w == NULL) {
-        return;
-    }
-    if (s_site_ac_ip[0] != '\0') {
-        strlcpy(w->wlan_ac_ip, s_site_ac_ip, sizeof(w->wlan_ac_ip));
-        w->wlan_ac_name[0] = '\0';
-    }
-    if (s_site_ssid[0] != '\0') {
-        strlcpy(w->ssid, s_site_ssid, sizeof(w->ssid));
-    }
-}
-
 void portal_set_site(const char *base, const char *ac_ip, const char *ssid)
 {
     if (base != NULL) {
@@ -155,8 +125,6 @@ void portal_set_site(const char *base, const char *ac_ip, const char *ssid)
         s_wlan.wlan_ac_ip[0] = '\0';
         s_wlan.wlan_ac_name[0] = '\0';
     }
-    /* 关键：配置改完立刻同步进当前缓存，否则要重启才生效。 */
-    portal_apply_site_params(&s_wlan);
     ESP_LOGI(TAG, "站点参数: base=%s ac=%s ssid=%s",
              portal_base_url(), site_ac_ip(), site_ssid());
     /* 用新的默认值补一次空的 AC/SSID，免得刚改完地址、探测又没拿到参数时是空字段 */
@@ -216,7 +184,13 @@ static void portal_load_wlan(void)
 
     /* 用户显式配置的站点参数优先于上次抓到的缓存：
        否则换了学校、旧学校缓存里的 ac_ip / ssid 会一直把新配置盖住 */
-    portal_apply_site_params(&s_wlan);
+    if (s_site_ac_ip[0] != '\0') {
+        strlcpy(s_wlan.wlan_ac_ip, s_site_ac_ip, sizeof(s_wlan.wlan_ac_ip));
+        s_wlan.wlan_ac_name[0] = '\0';
+    }
+    if (s_site_ssid[0] != '\0') {
+        strlcpy(s_wlan.ssid, s_site_ssid, sizeof(s_wlan.ssid));
+    }
 }
 
 void portal_client_set_my_ip(const char *ip)
@@ -248,51 +222,11 @@ static bool s_abort_when_full = false;
 /* 最近一次请求是否因为 DNS 解析失败（getaddrinfo 202）而失败 */
 static volatile bool s_dns_failed = false;
 static volatile int  s_req_timeout_override = 0;   /* >0 时临时覆盖 http_request 超时(ms)，用于快速探测 */
+/* 谁有权用上面那个覆盖值。探测任务是主循环，注销/登录可能在别的任务里并发跑；
+   不加归属判断的话，探测把超时压到 1200ms 的瞬间，注销请求也会被压到 1200ms，
+   弱网（实测理工大 rssi -80）下必然超时返回 -1。 */
+static volatile TaskHandle_t s_req_timeout_owner = NULL;
 static volatile bool s_login_busy = false;   /* 登录进行中，测试命令别插队 */
-
-/* 门户 API 互斥：串口命令(LOGOUT/CAPIMG)与主循环的探测/登录会并发调用，
-   共用 s_cookie / s_abort_when_full / s_req_timeout_override / s_last_reply，
-   并发会互相踩（响应被判截断、cookie 撕裂）。用一把递归锁把"主循环侧"的
-   入口串行化；串口侧用 trylock（拿不到就回 busy），绝不阻塞主循环。 */
-static SemaphoreHandle_t s_api_mux = NULL;
-static StaticSemaphore_t s_api_mux_buf;
-static portMUX_TYPE s_api_init_mux = portMUX_INITIALIZER_UNLOCKED;
-
-static SemaphoreHandle_t api_mux_get(void)
-{
-    portENTER_CRITICAL(&s_api_init_mux);
-    if (s_api_mux == NULL) {
-        s_api_mux = xSemaphoreCreateRecursiveMutexStatic(&s_api_mux_buf);
-    }
-    portEXIT_CRITICAL(&s_api_init_mux);
-    return s_api_mux;
-}
-
-static void portal_api_lock(void)
-{
-    SemaphoreHandle_t m = api_mux_get();
-    if (m) {
-        xSemaphoreTakeRecursive(m, portMAX_DELAY);
-    }
-}
-
-void portal_api_unlock(void)
-{
-    SemaphoreHandle_t m = api_mux_get();
-    if (m) {
-        xSemaphoreGiveRecursive(m);
-    }
-}
-
-/* 非阻塞占用：串口命令用，拿不到返回 false（门户正在探测/登录） */
-bool portal_api_trylock(void)
-{
-    SemaphoreHandle_t m = api_mux_get();
-    if (m == NULL) {
-        return false;
-    }
-    return xSemaphoreTakeRecursive(m, 0) == pdTRUE;
-}
 
 static void store_cookie(const char *raw)
 {
@@ -418,9 +352,14 @@ static esp_err_t http_event(esp_http_client_event_t *e)
             } else {
                 b->truncated = true;
                 b->status = esp_http_client_get_status_code(e->client);
-                if (s_abort_when_full) {
-                    return ESP_FAIL;      /* 够判断了，别再往下读 */
-                }
+                /* 【关键】不要在这里 return ESP_FAIL。
+                   那样会让 esp_http_client 主动断开 TCP，服务端 chunked 响应
+                   还没传完就被掐断，于是刷出几十条
+                   "Incomplete chunked data received -1" ——这些"错误"全是
+                   我们自己制造的，不是 AC 劫持（2026-12-08 复查确认）。
+                   现在改为：继续接收、超出缓冲的部分直接丢弃，truncated 已标记，
+                   上层依旧能据此判断"够不够用"。多读几 KB 换一个干净的协议结束。 */
+                (void) s_abort_when_full;
             }
         }
         break;
@@ -456,7 +395,11 @@ static int http_request(const char *url, esp_http_client_method_t method,
         .method                = method,
         .event_handler         = http_event,
         .user_data             = &ctx,
-        .timeout_ms            = s_req_timeout_override > 0 ? s_req_timeout_override : HTTP_TIMEOUT_MS,
+        /* 只有"设置者本人"能用短超时；别的任务（注销/登录）一律走默认值，
+           否则并发的探测会把它们的超时也压到 1200ms */
+        .timeout_ms            = (s_req_timeout_override > 0 &&
+                                  s_req_timeout_owner == xTaskGetCurrentTaskHandle())
+                                 ? s_req_timeout_override : HTTP_TIMEOUT_MS,
         .disable_auto_redirect = no_redirect,
         .buffer_size           = 1024,
         .buffer_size_tx        = 1024,
@@ -516,7 +459,10 @@ static bool param_get(const char *url, const char *key, char *out, size_t cap)
     if (!url || !key || !out || cap == 0) {
         return false;
     }
-    char lower_url[LOCATION_CAP * 2];
+    /* 小写副本必须能装下整页 HTML：自适应解析时传进来的常常是 200 劫持页
+       （实测 5468 字节），原来只给 512 字节，靠后的 wlanuserip/httpBase 会
+       根本不在副本里 → 特征命中了、参数却取不到。放到 PSRAM，别占任务栈。 */
+    EXT_RAM_BSS_ATTR static char lower_url[BODY_CAP];
     char lower_key[32];
     strlcpy(lower_url, url, sizeof(lower_url));
     strlcpy(lower_key, key, sizeof(lower_key));
@@ -610,8 +556,63 @@ static void take_portal_params(const char *url, portal_wlan_t *out)
     if (strstr(url, "YOUR_PORTAL_IP") == NULL &&
         strstr(url, "index.wlan") == NULL &&
         strstr(url, "wlanuserip") == NULL &&
-        strstr(url, "wlanacip") == NULL) {
+        strstr(url, "wlanacip") == NULL &&
+        strstr(url, "wlanUserIp") == NULL &&
+        strstr(url, "wlanAcIp") == NULL &&
+        strstr(url, "httpBase") == NULL) {
         return;
+    }
+    ESP_LOGI(TAG, "take_params url=%.120s", url ? url : "(null)");
+    /* 全自适应：从 AC 劫持 URL 反推 门户 base / AC IP / ssid。
+       上面的门户特征校验已保证不会被普通 302 骗；配置项降为兜底。 */
+    {
+        bool got_base = false;
+        const char *p = strstr(url, "://");
+        if (p != NULL) {
+            const char *h = p + 3;
+            const char *q = strchr(h, '/');
+            size_t n = q ? (size_t) (q - url) : strlen(url);
+            if (n > 10 && n < sizeof(s_base)) {
+                memcpy(s_base, url, n);
+                s_base[n] = '\0';
+                ESP_LOGW(TAG, "自适应门户 base=%s", s_base);
+                got_base = true;
+            }
+        }
+        if (!got_base) {
+            /* 200 劫持返回的是 HTML：从页面里的 httpBase = "http://..." 取 */
+            const char *hb = strstr(url, "httpBase");
+            if (hb != NULL) {
+                const char *q2 = strstr(hb, "http://");
+                if (q2 == NULL) {
+                    q2 = strstr(hb, "https://");
+                }
+                if (q2 != NULL) {
+                    const char *e2 = strchr(q2, '"');
+                    if (e2 == NULL) {
+                        e2 = strchr(q2, '\'');
+                    }
+                    if (e2 == NULL) {
+                        e2 = strchr(q2, ';');
+                    }
+                    size_t n2 = e2 ? (size_t) (e2 - q2) : strlen(q2);
+                    if (n2 > 10 && n2 < sizeof(s_base)) {
+                        memcpy(s_base, q2, n2);
+                        s_base[n2] = '\0';
+                        ESP_LOGW(TAG, "自适应门户 base(HTML)=%s", s_base);
+                    }
+                }
+            }
+        }
+        char tmp[48];
+        if (param_get(url, "ssid", tmp, sizeof(tmp)) && tmp[0] != '\0') {
+            strlcpy(s_site_ssid, tmp, sizeof(s_site_ssid));
+            ESP_LOGW(TAG, "自适应 ssid=%s", s_site_ssid);
+        }
+        if (param_get(url, "wlanacip", tmp, sizeof(tmp)) && tmp[0] != '\0') {
+            strlcpy(s_site_ac_ip, tmp, sizeof(s_site_ac_ip));
+            ESP_LOGW(TAG, "自适应 ac=%s", s_site_ac_ip);
+        }
     }
     portal_wlan_t w;
     wlan_clear(&w);
@@ -636,8 +637,8 @@ static void take_portal_params(const char *url, portal_wlan_t *out)
    实测：只有"没网"的时候门户才会弹，所以必须主动撞一下。 */
 static bool trigger_portal_redirect(portal_wlan_t *out)
 {
-    static const char *urls[] = { PROBE_URL3, PROBE_URL4 };
-    static char body[512];
+    static const char *urls[] = { "http://223.5.5.5/", "http://1.1.1.1/" };  /* 直连IP触发，不依赖DNS */
+    static char body[4096];      /* 200 劫持页需读到 wlanacip/ssid/httpBase，512 太小 */
 
     for (int i = 0; i < 2; i++) {
         char loc[LOCATION_CAP] = { 0 };
@@ -958,8 +959,7 @@ static portal_probe_t probe_portal_by_ip(portal_wlan_t *out)
     }
 
     /* 兜底：走域名“触发门户跳转”拿参数（DNS 可用时才快，排在 IP 直连之后） */
-    if (s_dns_dead_until_ms <= esp_timer_get_time() / 1000 &&
-        trigger_portal_redirect(&fresh) && fresh.wlan_user_ip[0] != '\0') {
+    if (trigger_portal_redirect(&fresh) && fresh.wlan_user_ip[0] != '\0') {
         if (out) {
             *out = fresh;
         }
@@ -1002,18 +1002,121 @@ static portal_probe_t probe_portal_by_ip(portal_wlan_t *out)
      ② 现在主动撞一次门户跳转
    拿不到就返回 false，调用方不要提交空 IP。 */
 
+/* 极简 HTTP 事件处理：只把响应体拷进缓冲区（供 IP 直连取 IP 用）。 */
+typedef struct {
+    char  *buf;
+    size_t cap;
+    size_t len;
+} tiny_buf_t;
+
+static esp_err_t tiny_http_evt(esp_http_client_event_t *e)
+{
+    if (e->event_id == HTTP_EVENT_ON_DATA && e->user_data != NULL) {
+        tiny_buf_t *b = (tiny_buf_t *) e->user_data;
+        size_t n = (size_t) e->data_len;
+        if (b->len + n > b->cap) {
+            n = b->cap - b->len;
+        }
+        if (n > 0) {
+            memcpy(b->buf + b->len, e->data, n);
+            b->len += n;
+        }
+    }
+    return ESP_OK;
+}
+
+/* 用 IP 直连（不依赖 DNS）访问"回显出口 IP"的服务：
+   URL 直接写 IP，Host 头填域名，服务器照常返回纯文本 IP。
+   校园网未认证阶段常把 DNS 整个封掉（getaddrinfo 202），
+   此时按域名取公网 IP 必然失败，只能用这条硬编码 IP 的兜底。
+   实测 118.184.169.46 = ip.3322.net，返回纯文本出口 IP。 */
+static bool fetch_public_ip_by_ip_direct(char *out, size_t cap)
+{
+    static const struct {
+        const char *ip_url;
+        const char *host;
+    } eps[] = {
+        { "http://118.184.169.46/", "ip.3322.net" },      /* 主：纯文本出口 IP */
+        { "http://118.184.169.48/", "members.3322.org" }, /* 备 */
+    };
+    EXT_RAM_BSS_ATTR static char body[256];   /* 纯文本 IP 只需十几字节，留余量给换行/HTTP 头 */
+
+    for (int i = 0; i < (int) (sizeof(eps) / sizeof(eps[0])); i++) {
+        tiny_buf_t tb = { .buf = body, .cap = sizeof(body) - 1, .len = 0 };
+        esp_http_client_config_t cfg = {
+            .url            = eps[i].ip_url,
+            .method         = HTTP_METHOD_GET,
+            .event_handler  = tiny_http_evt,
+            .user_data      = &tb,
+            .timeout_ms     = 5000,
+            .buffer_size    = 256,
+            .buffer_size_tx = 256,
+        };
+        esp_http_client_handle_t cli = esp_http_client_init(&cfg);
+        if (!cli) {
+            continue;
+        }
+        /* 关键：Host 头必须与证书/站点一致，否则服务器可能不认 */
+        esp_http_client_set_header(cli, "Host", eps[i].host);
+        esp_http_client_set_header(cli, "User-Agent", PORTAL_UA);
+        esp_http_client_set_header(cli, "Accept", "*/*");
+
+        esp_err_t err = esp_http_client_perform(cli);
+        int st = (err == ESP_OK) ? esp_http_client_get_status_code(cli) : -1;
+        esp_http_client_cleanup(cli);
+
+        if (st != 200 || tb.len < 7) {
+            continue;
+        }
+        body[tb.len] = '\0';
+
+        /* 校验 IPv4 形状 */
+        char ip[32];
+        size_t n = 0;
+        for (size_t k = 0; k < tb.len && n < sizeof(ip) - 1; k++) {
+            char ch = body[k];
+            if ((ch >= '0' && ch <= '9') || ch == '.') {
+                ip[n++] = ch;
+            }
+        }
+        ip[n] = '\0';
+        int dots = 0;
+        for (size_t k = 0; k < n; k++) {
+            if (ip[k] == '.') {
+                dots++;
+            }
+        }
+        if (dots == 3 && n >= 7 && n <= 15) {
+            strlcpy(out, ip, cap);
+            ESP_LOGI(TAG, "IP直连取到出口 IP: %s（%s，免DNS）", ip, eps[i].host);
+            return true;
+        }
+    }
+    return false;
+}
+
 /* 问一个 IP 回显服务，拿本机出口公网 IP。
    门户登录时会比对 wlanUserIp 是否等于真实来源 IP，
    缓存里的旧 IP 会导致"用户名或密码错误"。 */
 bool portal_get_public_ip(char *out, size_t cap)
 {
+    /* 【第一优先】IP 直连：校园网未认证时 DNS 被拦，域名方式必然失败，
+       先走硬编码 IP，保证一定能拿到真实出口 IP。 */
+    if (fetch_public_ip_by_ip_direct(out, cap)) {
+        return true;
+    }
+
     static const char *urls[] = {
         "http://ip.3322.net",
         "http://ifconfig.me/ip",
         "http://api.ipify.org",
     };
     for (int i = 0; i < (int) (sizeof(urls) / sizeof(urls[0])); i++) {
-        char body[64];
+        /* 原 64 字节只够装纯文本 IP；这三个回显站返回的是 HTML，
+           实测 63 字节缓冲必然截断（日志「响应被截断（缓冲区 63 字节）」），
+           截断后拼不出合法 IPv4 → 「取真实出口 IP 失败」→ 沿用过期 userip
+           → 门户可能判 Errorcode 20。放大到 1KB 并放 PSRAM，别占主任务栈。 */
+        EXT_RAM_BSS_ATTR static char body[1024];
         size_t len = 0;
         int st = http_request(urls[i], HTTP_METHOD_GET, NULL, 0, false,
                               body, sizeof(body) - 1, &len, NULL, 0);
@@ -1053,20 +1156,14 @@ bool portal_refresh_params(portal_wlan_t *out)
     }
     portal_load_wlan();
 
-    /* ① 先主动撞一次 302：未认证时能拿到最新的真实参数。
-       DNS 已失败时跳过，直接走出口 IP + 缓存 AC，强制认证不依赖跳转页。 */
+    /* ① 先主动撞一次 302：未认证时能拿到最新的真实参数 */
     portal_wlan_t fresh;
     memset(&fresh, 0, sizeof(fresh));
-    if (s_dns_dead_until_ms <= esp_timer_get_time() / 1000 &&
-        trigger_portal_redirect(&fresh) && fresh.wlan_user_ip[0] != '\0') {
+    if (trigger_portal_redirect(&fresh) && fresh.wlan_user_ip[0] != '\0') {
         *out = fresh;
-        portal_apply_site_params(out);
         ESP_LOGI(TAG, "撞 302 拿到最新参数: user_ip=%s ac_ip=%s",
                  out->wlan_user_ip, out->wlan_ac_ip);
         return true;
-    }
-    if (s_dns_dead_until_ms > esp_timer_get_time() / 1000) {
-        ESP_LOGW(TAG, "DNS 熔断中，强制认证跳过 302，直接用出口 IP + 缓存 AC");
     }
 
     /* ② 已经在线时没有 302，就用缓存里的 AC 信息 + 实测的出口 IP。
@@ -1074,7 +1171,6 @@ bool portal_refresh_params(portal_wlan_t *out)
     portal_load_wlan();
     if (s_wlan.wlan_ac_ip[0] != '\0') {
         *out = s_wlan;
-        portal_apply_site_params(out);
         char pub[32] = { 0 };
         if (portal_get_public_ip(pub, sizeof(pub))) {
             strlcpy(out->wlan_user_ip, pub, sizeof(out->wlan_user_ip));
@@ -1087,7 +1183,6 @@ bool portal_refresh_params(portal_wlan_t *out)
     /* ③ 实在拿不到就退回缓存 */
     if (s_wlan.wlan_user_ip[0] != '\0' && s_wlan.wlan_ac_ip[0] != '\0') {
         *out = s_wlan;
-        portal_apply_site_params(out);
         ESP_LOGW(TAG, "退回缓存参数（IP 可能已过期）: user_ip=%s ac_ip=%s",
                  out->wlan_user_ip, out->wlan_ac_ip);
         return true;
@@ -1109,7 +1204,7 @@ static bool probe_ip_trigger_fast(portal_wlan_t *out)
     portal_wlan_t fresh;
     memset(&fresh, 0, sizeof(fresh));
     bool hit = false;
-    int old_ov = s_req_timeout_override;
+    s_req_timeout_owner = xTaskGetCurrentTaskHandle();   /* 声明这个短超时归我 */
     s_req_timeout_override = 1200;
     for (int i = 0; i < 1 && !hit; i++) {
         memset(loc, 0, sizeof(loc));
@@ -1130,69 +1225,15 @@ static bool probe_ip_trigger_fast(portal_wlan_t *out)
             hit = true;
         }
     }
-    s_req_timeout_override = old_ov;
+    s_req_timeout_override = 0;
+    s_req_timeout_owner = NULL;      /* 交还超时权 */
     if (hit && out) {
         *out = fresh;
     }
     return hit;
 }
 
-static portal_probe_t probe_portal_by_ip(portal_wlan_t *out);
-
-/* 不依赖 DNS 的在线判定：在线时 1.1.1.1 回 301、223.5.5.5 回 404，
-   这两条响应稳定且快（实测 <200ms）。只接受明确的服务器响应，
-   200 可能是门户登录页，不能据此判在线。 */
-static bool probe_ip_online_direct(void)
-{
-    static const char *urls[] = { "http://1.1.1.1/", "http://223.5.5.5/" };
-    char loc[LOCATION_CAP];
-    size_t blen = 0;
-    EXT_RAM_BSS_ATTR static char body[512];
-    int old_ov = s_req_timeout_override;
-    s_req_timeout_override = 1500;
-
-    bool online = false;
-    for (int i = 0; i < 2 && !online; i++) {
-        memset(loc, 0, sizeof(loc));
-        blen = 0;
-        int st = http_request(urls[i], HTTP_METHOD_GET, NULL, 0, true,
-                              body, sizeof(body), &blen, loc, sizeof(loc));
-        if (st <= 0) {
-            continue;
-        }
-        bool portal = (loc[0] != '\0' &&
-                       (strstr(loc, "wlan") != NULL || strstr(loc, "portal") != NULL)) ||
-                      (blen > 0 && (strstr(body, "wlanuserip") != NULL ||
-                                    strstr(body, "index.wlan") != NULL ||
-                                    strstr(body, "portalLogin") != NULL));
-        if (portal) {
-            continue;   /* 门户拦截：交给上层走 IP 登录 */
-        }
-        /* 只认这两条固定响应：
-           1.1.1.1 在线是 301（或 302 且仍指向 1.1.1.1）；
-           223.5.5.5 在线是 404。
-           不能把任意 302/404 都当在线——门户可能把 302 指到登录页。 */
-        bool ok = false;
-        if (i == 0) {
-            /* 必须是 Cloudflare 的 1.1.1.1 跳转；不能只看 301，
-               某些 AP 会把 1.1.1.1 301 到自己的登录页，误判成在线。 */
-            ok = (st == 301 || st == 302) && strstr(loc, "1.1.1.1") != NULL;
-        } else {
-            ok = (st == 404);
-        }
-        if (st == 204) {
-            ok = true;
-        }
-        if (ok) {
-            online = true;
-            ESP_LOGD(TAG, "IP 直连在线判定：%s HTTP %d", urls[i], st);
-        }
-    }
-    s_req_timeout_override = old_ov;
-    return online;
-}
-
-static portal_probe_t portal_probe_inner(portal_wlan_t *out)
+portal_probe_t portal_probe(portal_wlan_t *out)
 {
     portal_load_wlan();
 
@@ -1212,31 +1253,15 @@ static portal_probe_t portal_probe_inner(portal_wlan_t *out)
         }
     }
 
-    /* 不依赖 DNS 先判一次在线：在线时 1~2 秒就能确认，
-       避免随后 getaddrinfo 卡 20~70 秒。 */
-    if (probe_ip_online_direct()) {
-        return PORTAL_ONLINE;
-    }
-
     /* 先用多个站点快速判定到底有没有网（校园网常单独拦 bing） */
     {
-        /* DNS 刚失败过：跳过域名探测，直接走门户 IP。
-           getaddrinfo 不受 HTTP 超时约束，实测能把一次 probe 拖到 72 秒。 */
-        if (s_dns_dead_until_ms > esp_timer_get_time() / 1000) {
-            ESP_LOGW(TAG, "DNS 熔断中，跳过域名探测，直接走门户 IP");
-            return probe_portal_by_ip(out);
-        }
         portal_wlan_t tmp2;
         memset(&tmp2, 0, sizeof(tmp2));
         int r = probe_multi_online(&tmp2);
         if (r > 0) {
-            s_dns_dead_until_ms = 0;
             return PORTAL_ONLINE;
         }
         if (r == -2) {
-            /* 域名探测全失败：熔断 10 分钟，后续直接走 IP，避免每轮
-               getaddrinfo 再阻塞几十秒。 */
-            s_dns_dead_until_ms = esp_timer_get_time() / 1000 + 10LL * 60 * 1000;
             /* 探测站点全都拿不到响应。注意：这通常是 DNS 挂了，
                而门户登录全程走 IP，根本不需要 DNS ——
                所以先用门户 IP 直接问一次，别直接放弃。
@@ -1270,11 +1295,21 @@ static portal_probe_t portal_probe_inner(portal_wlan_t *out)
 
     if (status < 0) {
         s_dns_failed = true;    /* 连域名都解不出，主循环会重设 DNS */
-        s_dns_dead_until_ms = esp_timer_get_time() / 1000 + 10LL * 60 * 1000;
-        /* DNS 已失败，不再重复域名跳转（否则又卡 50 秒以上），
-           直接走门户 IP 判断是否只是需要登录。 */
-        ESP_LOGW(TAG, "cn.bing.com 连不上，跳过域名跳转，直接走门户 IP");
-        return probe_portal_by_ip(out);
+        /* 连 cn.bing.com 都到不了：先主动撞一次，逼 AC 把门户地址吐出来 */
+        ESP_LOGW(TAG, "cn.bing.com 连不上，主动触发门户跳转");
+        portal_load_wlan();
+        portal_wlan_t fresh;
+        memset(&fresh, 0, sizeof(fresh));
+        if (trigger_portal_redirect(&fresh) && fresh.wlan_user_ip[0] != '\0') {
+            if (out) {
+                *out = fresh;
+            }
+            return PORTAL_NEED_LOGIN;
+        }
+        /* 连 bing 都没响应，也没从门户跳转里抓到真实参数：
+           大概率是网络不通，不要用默认 AC 地址伪造一个门户 */
+        ESP_LOGW(TAG, "bing 无响应且抓不到门户参数，判定网络不可达");
+        return PORTAL_UNREACHABLE;
     }
 
     if (status >= 300 && status < 400) {
@@ -1322,25 +1357,6 @@ static portal_probe_t portal_probe_inner(portal_wlan_t *out)
     return PORTAL_NEED_LOGIN;
 }
 
-/* 对外入口：和串口命令共用一把锁，避免并发踩共享状态 */
-portal_probe_t portal_probe(portal_wlan_t *out)
-{
-    portal_api_lock();
-    /* 探测阶段统一限时 2 秒：DNS 被拦时 getaddrinfo/连接失败可能拖到 4 秒，
-       多个站点叠加会让界面长时间停在“检测中”。登录 POST 有独立的 12 秒覆盖。 */
-    int old_ov = s_req_timeout_override;
-    if (old_ov <= 0 || old_ov > 2000) {
-        s_req_timeout_override = 2000;
-    }
-    int64_t t0 = esp_timer_get_time() / 1000;
-    portal_probe_t r = portal_probe_inner(out);
-    int64_t dt = esp_timer_get_time() / 1000 - t0;
-    s_req_timeout_override = old_ov;
-    ESP_LOGI(TAG, "portal_probe 耗时 %lld ms -> %d", (long long) dt, (int) r);
-    portal_api_unlock();
-    return r;
-}
-
 const portal_wlan_t *portal_last_wlan(void)
 {
     return &s_wlan;
@@ -1350,82 +1366,25 @@ const portal_wlan_t *portal_last_wlan(void)
 /* 首页绑定                                                           */
 /* ------------------------------------------------------------------ */
 
-static bool html_input_value(const char *html, const char *name, char *out, size_t cap);
-
-static int portal_open_index_fill(portal_wlan_t *w)
+int portal_open_index(const portal_wlan_t *w)
 {
     if (!w) {
         w = &s_wlan;
     }
-    /* 无论调用方传的是探测抓到的参数还是缓存，都先套上用户配置的站点值 */
-    portal_apply_site_params(w);
     /* 最坏情况：门户地址 127 + 四个 47 字节参数 + 固定分隔符 ≈ 375，
-       但参数必须 URL 编码（SSID 常含空格，如 "Home WiFi"），
-       编码后最坏 3 倍，缓存必须留够。 */
-    char url[PORTAL_BASE_MAX + 768];
-    char q[640];
-    q[0] = '\0';
-    url_append(q, sizeof(q), "wlanuserip", w->wlan_user_ip);
-    url_append(q, sizeof(q), "wlanacname", w->wlan_ac_name);
-    url_append(q, sizeof(q), "wlanacip", w->wlan_ac_ip);
-    url_append(q, sizeof(q), "ssid", w->ssid);
-    size_t qn = strlen(q);
-    if (qn > 0 && q[qn - 1] == '&') {
-        q[qn - 1] = '\0';
-    }
-    snprintf(url, sizeof(url), "%s/index.wlan?%s", portal_base_url(), q);
+       url 必须留够，否则 -Wformat-truncation 直接报错 */
+    char url[PORTAL_BASE_MAX + 256];
+    snprintf(url, sizeof(url),
+             "%s/index.wlan?wlanuserip=%s&wlanacname=%s&wlanacip=%s&ssid=%s",
+             portal_base_url(),
+             w->wlan_user_ip, w->wlan_ac_name, w->wlan_ac_ip, w->ssid);
 
     EXT_RAM_BSS_ATTR static char body[BODY_CAP];   /* static：4KB 不能放栈上，主任务栈会爆 */
     size_t len = 0;
     int status = http_request(url, HTTP_METHOD_GET, NULL, 0, false,
                               body, sizeof(body), &len, NULL, 0);
     ESP_LOGI(TAG, "open_index -> %d (%u 字节)", status, (unsigned) len);
-
-    /* 保留首页原文，供串口 PORTALHTML 导出分析隐藏字段 */
-    if (status == 200 && len < sizeof(s_last_reply)) {
-        memcpy(s_last_reply, body, len);
-        s_last_reply[len] = '\0';
-        s_last_reply_len = len;
-    }
-
-    /* 浏览器登录页里常带隐藏字段 wlanAcName 等；只靠跳转 URL 常常拿不到，
-       导致提交时 wlanAcName 为空，联通侧会报 Errorcode 20（Realm invalid）。
-       拿到 200 页面后，把这些字段补进参数（已有值不覆盖）。 */
-    if (status == 200) {
-        char v[48];
-        if (w->wlan_ac_name[0] == '\0') {
-            if (html_input_value(body, "wlanAcName", v, sizeof(v)) ||
-                html_input_value(body, "wlanacname", v, sizeof(v))) {
-                strlcpy(w->wlan_ac_name, v, sizeof(w->wlan_ac_name));
-            }
-        }
-        if (w->wlan_ac_ip[0] == '\0') {
-            if (html_input_value(body, "wlanAcIp", v, sizeof(v)) ||
-                html_input_value(body, "wlanacip", v, sizeof(v))) {
-                strlcpy(w->wlan_ac_ip, v, sizeof(w->wlan_ac_ip));
-            }
-        }
-        if (w->wlan_user_ip[0] == '\0') {
-            if (html_input_value(body, "wlanUserIp", v, sizeof(v)) ||
-                html_input_value(body, "wlanuserip", v, sizeof(v))) {
-                strlcpy(w->wlan_user_ip, v, sizeof(w->wlan_user_ip));
-            }
-        }
-        if (w->ssid[0] == '\0') {
-            if (html_input_value(body, "ssid", v, sizeof(v))) {
-                strlcpy(w->ssid, v, sizeof(w->ssid));
-            }
-        }
-        ESP_LOGI(TAG, "index 参数: acname=%s acip=%s userip=%s ssid=%s",
-                 w->wlan_ac_name, w->wlan_ac_ip, w->wlan_user_ip, w->ssid);
-    }
     return (status == 200) ? 0 : -1;
-}
-
-int portal_open_index(const portal_wlan_t *w)
-{
-    portal_wlan_t tmp = w ? *w : s_wlan;
-    return portal_open_index_fill(&tmp);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1542,19 +1501,12 @@ static bool fetch_captcha(char *code_id, size_t id_cap,
     size_t png_len = 0;
     status = http_request(url, HTTP_METHOD_GET, NULL, 0, false,
                           (char *) png, sizeof(s_last_png), &png_len, NULL, 0);
+    s_last_png_len = png_len;
     ESP_LOGI(TAG, "IMG 返回 status=%d len=%u url=%.60s", status, (unsigned) png_len, url);
     if (status != 200 || png_len < 64) {
         ESP_LOGW(TAG, "下载验证码图片失败（%d, %u 字节）", status, (unsigned) png_len);
-        /* 失败时缓冲区里是半截数据，长度必须清零：否则 CAPIMG 导出会按上一次
-           的成功长度交出这段垃圾。写入与读取侧用同一把锁。 */
-        portENTER_CRITICAL(&s_captcha_snap_lock);
-        s_last_png_len = 0;
-        portEXIT_CRITICAL(&s_captcha_snap_lock);
         return false;
     }
-    portENTER_CRITICAL(&s_captcha_snap_lock);
-    s_last_png_len = png_len;
-    portEXIT_CRITICAL(&s_captcha_snap_lock);
 
     /* 3) 解码 PNG */
     static uint8_t rgb[CAPTCHA_IMG_W * CAPTCHA_IMG_H * 3];
@@ -1699,9 +1651,12 @@ static void extract_message(const char *html, char *out, size_t cap)
 }
 
 /* 注销：POST /portalLogout.wlan?isCloseWindow=N&<ts>
-   字段从门户的下线页面扒出来的：wlanacname / wlanacip / myTime /
-   wlanuserip / ssid / logouttimes */
-portal_login_t portal_logout(const portal_wlan_t *w, char *msg, size_t msg_len)
+   【字段名大小写敏感】必须和登录表单一致：wlanAcName / wlanAcIp / wlanUserIp。
+   2026-12-07 实测：写成小写（wlanacip / wlanuserip）门户应答 200 但**完全不处理**，
+   会话照旧；改成大写并补上 userName 后，同一次请求立刻把会话踢掉
+   （generate_204 由 204 变成被劫持）。userName 缺失同样静默无效，必填。 */
+portal_login_t portal_logout(const portal_wlan_t *w, const char *user,
+                             char *msg, size_t msg_len)
 {
     if (msg && msg_len) {
         msg[0] = '\0';
@@ -1712,12 +1667,15 @@ portal_login_t portal_logout(const portal_wlan_t *w, char *msg, size_t msg_len)
 
     EXT_RAM_BSS_ATTR static char form[BODY_CAP];
     form[0] = '\0';
-    url_append(form, sizeof(form), "wlanacname", w->wlan_ac_name);
-    url_append(form, sizeof(form), "wlanacip",  w->wlan_ac_ip);
+    url_append(form, sizeof(form), "wlanAcName", w->wlan_ac_name);
+    url_append(form, sizeof(form), "wlanAcIp",  w->wlan_ac_ip);
     url_append(form, sizeof(form), "myTime",    "");
-    url_append(form, sizeof(form), "wlanuserip", w->wlan_user_ip);
+    url_append(form, sizeof(form), "wlanUserIp", w->wlan_user_ip);
     url_append(form, sizeof(form), "ssid",      w->ssid);
     url_append(form, sizeof(form), "logouttimes", "1");
+    if (user != NULL && user[0] != '\0') {
+        url_append(form, sizeof(form), "userName", user);
+    }
     size_t n = strlen(form);
     if (n > 0 && form[n - 1] == '&') {
         form[n - 1] = '\0';
@@ -1729,8 +1687,16 @@ portal_login_t portal_logout(const portal_wlan_t *w, char *msg, size_t msg_len)
 
     EXT_RAM_BSS_ATTR static char body[BODY_CAP];
     size_t len = 0;
+    /* 注销是 POST，比探测的 GET 慢；弱网 4 秒不够（实测理工大 rssi -80 下 4s 直接超时）。
+       临时提到 12 秒，并用 owner 声明归属，发完立刻交还。 */
+    TaskHandle_t prev_owner = s_req_timeout_owner;
+    int prev_ovr = s_req_timeout_override;
+    s_req_timeout_owner = xTaskGetCurrentTaskHandle();
+    s_req_timeout_override = 12000;
     int status = http_request(url, HTTP_METHOD_POST, form, strlen(form), false,
                               body, sizeof(body), &len, NULL, 0);
+    s_req_timeout_override = prev_ovr;
+    s_req_timeout_owner = prev_owner;
     if (status < 0 || len == 0) {
         ESP_LOGW(TAG, "注销请求失败（%d）", status);
         return PORTAL_LOGIN_NETERR;
@@ -1754,7 +1720,8 @@ static portal_login_t submit_login_ex(const char *user, const char *user_pwd_enc
                                       const portal_wlan_t *w, bool force,
                                       char *msg, size_t msg_len)
 {
-    char form[BODY_CAP];
+    /* 必须 static 放 PSRAM：BODY_CAP 已增到 8KB，放栈上会直接爆任务栈 */
+    EXT_RAM_BSS_ATTR static char form[BODY_CAP];
     form[0] = '\0';
 
     url_append(form, sizeof(form), "loginmode",  "static");
@@ -1804,12 +1771,8 @@ static portal_login_t submit_login_ex(const char *user, const char *user_pwd_enc
 
     EXT_RAM_BSS_ATTR static char body[BODY_CAP];   /* static：4KB 不能放栈上，主任务栈会爆 */
     size_t len = 0;
-    /* 门户 login 接口处理较慢时也要保证整次认证 <10 秒：提交限 5 秒 */
-    int old_timeout = s_req_timeout_override;
-    s_req_timeout_override = 5000;
     int status = http_request(url, HTTP_METHOD_POST, form, strlen(form), false,
                               body, sizeof(body), &len, NULL, 0);
-    s_req_timeout_override = old_timeout;
     if (status < 0 || len == 0) {
         ESP_LOGW(TAG, "提交登录失败（%d）", status);
         return PORTAL_LOGIN_NETERR;
@@ -1840,23 +1803,24 @@ static portal_login_t submit_login_ex(const char *user, const char *user_pwd_enc
     if (strstr(body, "已在线") != NULL) {
         return PORTAL_LOGIN_ALREADY;
     }
-    /* 只要正文提到“验证码”再加任意一种否定/失效词，就归到验证码错误。
-       原来只匹配“验证码错误 / 验证码不正确 / 请输入验证码”，门户换个文案
-       （“验证码输入错误 / 验证码已过期 / 请重新输入验证码”）就会落到下面的
-       通用“错误/失败”分支 → PORTAL_LOGIN_FAILED → 直接进 30s→30min 退避，
-       白白丢掉一次几乎免费的“换张图再识别”机会。 */
-    if (strstr(body, "验证码") != NULL &&
-        (strstr(body, "错误")     != NULL || strstr(body, "不正确") != NULL ||
-         strstr(body, "有误")     != NULL || strstr(body, "过期")   != NULL ||
-         strstr(body, "失效")     != NULL || strstr(body, "请输入") != NULL ||
-         strstr(body, "重新输入") != NULL)) {
+    if (strstr(body, "验证码错误") != NULL ||
+        strstr(body, "验证码不正确") != NULL ||
+        strstr(body, "请输入验证码") != NULL) {
         return PORTAL_LOGIN_CAPTCHA;
+    }
+    /* 【判定顺序】失败/否定词必须排在"成功"之前。
+       门户回的是整页 HTML，里面常带"登录成功"这类模板/JS 文本；
+       若先判成功，一张失败页也可能被判成成功（假在线）。
+       宁可先判失败（最坏是多试一次，可自愈），也不要把失败当成功。
+       注意"验证码错误/不正确"已在上一个分支被 CAPTCHA 捕获，不会落到这里。 */
+    if (strstr(body, "错误") != NULL || strstr(body, "失败") != NULL ||
+        strstr(body, "不正确") != NULL || strstr(body, "有误") != NULL ||
+        strstr(body, "无效") != NULL || strstr(body, "拒绝") != NULL ||
+        strstr(body, "已过期") != NULL) {
+        return PORTAL_LOGIN_FAILED;
     }
     if (strstr(body, "登录成功") != NULL || strstr(body, "成功登录") != NULL) {
         return PORTAL_LOGIN_OK;
-    }
-    if (strstr(body, "错误") != NULL || strstr(body, "失败") != NULL) {
-        return PORTAL_LOGIN_FAILED;
     }
     /* v16 宽松判定（用户选择恢复）：前面已排除"已在线 / 验证码错 / 明确成功 /
        明确错误/失败"，走到这里说明门户没给明确的失败结论，就按成功收尾——
@@ -1965,11 +1929,6 @@ portal_login_t portal_force_login(const char *user, const char *password,
                                   const portal_wlan_t *w,
                                   char *msg, size_t msg_len)
 {
-    /* 顶号同样必须用配置里的 SSID/AC，不能用探测抓到的路由器 SSID */
-    portal_wlan_t ww = (w != NULL) ? *w : s_wlan;
-    portal_apply_site_params(&ww);
-    w = &ww;
-
     EXT_RAM_BSS_ATTR static char form[BODY_CAP];    /* static：4KB 不能放栈上 */
     form[0] = '\0';
 
@@ -1982,8 +1941,8 @@ portal_login_t portal_force_login(const char *user, const char *password,
     url_append(form, sizeof(form), "userPwd",    password);
     url_append(form, sizeof(form), "autoLogin",  "false");
 
-    char info[256];
-    snprintf(info, sizeof(info), "{\"acip\":\"%.47s\",\"userip\":\"%.47s\"}",
+    char info[128];
+    snprintf(info, sizeof(info), "{\"acip\":\"%s\",\"userip\":\"%s\"}",
              w->wlan_ac_ip, w->wlan_user_ip);
     url_append(form, sizeof(form), "onlineInfo", info);
 
@@ -2013,12 +1972,9 @@ portal_login_t portal_force_login(const char *user, const char *password,
     size_t len = 0;
     char force_url[PORTAL_BASE_MAX + 40];
     snprintf(force_url, sizeof(force_url), "%s/portalForceLogin.wlan", portal_base_url());
-    int old_timeout = s_req_timeout_override;
-    s_req_timeout_override = 6000;
     int status = http_request(force_url,
                               HTTP_METHOD_POST, form, strlen(form), false,
                               body, sizeof(body), &len, NULL, 0);
-    s_req_timeout_override = old_timeout;
     ESP_LOGI(TAG, "强制登录返回 status=%d len=%u", status, (unsigned) len);
     if (status < 0 || len == 0) {
         return PORTAL_LOGIN_NETERR;
@@ -2070,6 +2026,32 @@ static portal_login_t portal_login_inner(const char *user, const char *password,
         w = &s_wlan;
     }
 
+    /* 【关键修复】登录前无条件刷新 wlanUserIp 为真实出口 IP。
+       校园网的公网出口 IP 是动态分配的，会变化；板子 NVS 里缓存的旧 IP
+       过期后，门户比对 "提交的 userip" 与 "真实来源 IP" 不一致，
+       直接判业务鉴权失败（Errorcode 20）——这正是本机长期登不上的根因。
+       以前只在 userip 为空时才刷新，非空的旧值永远不更新，导致死循环。
+       不依赖 DNS（用 IP 直连取 IP），所以校园网封 DNS 时同样有效。 */
+    EXT_RAM_BSS_ATTR static portal_wlan_t w_fixed;
+    w_fixed = *w;
+    /* 【IP 来源顺序】门户页（open_index / 302 跳转）给的 wlanUserIp 就是 AC
+       自己认的出口 IP，最可信；公网回显站在未认证态常被 AC 劫持/RST
+       （实测每轮刷 11 条 "Incomplete chunked"），只在"完全没有 IP"时才兜底去问。
+       以前是无条件用回显值覆盖，既制造噪声，又可能在回显失败时沿用过期 IP。 */
+    if (w_fixed.wlan_user_ip[0] == '\0') {
+        char pub[32] = { 0 };
+        if (portal_get_public_ip(pub, sizeof(pub)) && pub[0] != '\0') {
+            ESP_LOGW(TAG, "门户没给 userip，用回显 IP 兜底: %s", pub);
+            strlcpy(w_fixed.wlan_user_ip, pub, sizeof(w_fixed.wlan_user_ip));
+        } else {
+            ESP_LOGW(TAG, "取不到任何出口 IP（门户也没给），继续尝试提交");
+        }
+    } else {
+        ESP_LOGI(TAG, "用门户给的 wlanUserIp=%s（跳过回显，避免被 AC 劫持）",
+                 w_fixed.wlan_user_ip);
+    }
+    w = &w_fixed;
+
     char enc[PWD_ENC_MAX_LEN + 1];
     int enc_err = portal_encrypt_password(password, enc, sizeof(enc));
     if (enc_err != 0) {
@@ -2086,25 +2068,11 @@ static portal_login_t portal_login_inner(const char *user, const char *password,
         return PORTAL_LOGIN_FAILED;
     }
 
-    portal_wlan_t ww = *w;
-    /* 所有登录路径都用用户配置的 SSID/AC，覆盖探测从 302 抓到的路由器 SSID */
-    portal_apply_site_params(&ww);
-    /* open_index 只用于建立会话绑定，失败也能继续取验证码；限 2.5 秒，避免拖慢整次认证 */
-    int old_ov = s_req_timeout_override;
-    if (old_ov <= 0 || old_ov > 2500) {
-        s_req_timeout_override = 2500;
-    }
-    portal_open_index_fill(&ww);
-    s_req_timeout_override = old_ov;
-    int64_t login_start_ms = esp_timer_get_time() / 1000;
+    portal_open_index(w);
 
     portal_login_t last = PORTAL_LOGIN_NETERR;
     bool want_force = false;      /* 下一轮提交是否带 forceLogin=1（顶号） */
     for (int attempt = 0; attempt < 4; attempt++) {
-        if ((esp_timer_get_time() / 1000) - login_start_ms > LOGIN_BUDGET_MS) {
-            ESP_LOGW(TAG, "认证耗时超过 %d 秒，停止继续重试", LOGIN_BUDGET_MS / 1000);
-            return (last == PORTAL_LOGIN_NETERR) ? PORTAL_LOGIN_NETERR : last;
-        }
         char code_id[64] = {0};
         char code[CAPTCHA_CHARS + 1] = {0};
 
@@ -2112,17 +2080,8 @@ static portal_login_t portal_login_inner(const char *user, const char *password,
            这样把"模型认错"的概率从 2.7% 压到接近 0。 */
         bool got = false;
         for (int reroll = 0; reroll < CAPTCHA_REROLL_MAX; reroll++) {
-            if ((esp_timer_get_time() / 1000) - login_start_ms > CAPTCHA_BUDGET_MS && got) {
-                break;                    /* 已经有一张，别为了置信度拖过总预算 */
-            }
             if (!fetch_captcha(code_id, sizeof(code_id), code, sizeof(code))) {
                 vTaskDelay(pdMS_TO_TICKS(800));
-                /* 手里已经有一张可用的就别再换：generateVerifyCode 只要
-                   请求成功就会让上一张失效，继续重取反而把这张也作废，
-                   最后提交必然“验证码错误”，白烧一次提交机会。 */
-                if (got) {
-                    break;
-                }
                 continue;
             }
             got = true;
@@ -2150,7 +2109,7 @@ static portal_login_t portal_login_inner(const char *user, const char *password,
             ESP_LOGW(TAG, "再次提交（forceLogin=1，新验证码 %s）", code);
         }
         ESP_LOGI(TAG, "提交登录：code=%s id=%.16s", code, code_id);
-        last = submit_login_ex(user, enc, code, code_id, &ww, want_force, msg, msg_len);
+        last = submit_login_ex(user, enc, code, code_id, w, want_force, msg, msg_len);
 
         /* 门户回"已在线，是否继续操作？"：再发一次带 forceLogin=1 的请求，
            相当于在网页上点"继续"，把别的设备的会话顶掉，
@@ -2159,37 +2118,19 @@ static portal_login_t portal_login_inner(const char *user, const char *password,
             /* 验证码是一次性的：第一次提交（回"已在线"）已把它消耗掉，
                所以顶号必须重新取图、重新识别，不能用旧的 code。 */
             ESP_LOGW(TAG, "账号已在线，用门户的强制登录接口顶号");
-            portal_login_t frc = portal_force_login(user, password, &ww, msg, msg_len);
-            if (frc == PORTAL_LOGIN_OK || frc == PORTAL_LOGIN_ALREADY) {
+            portal_login_t frc = portal_force_login(user, password, w, msg, msg_len);
+            if (frc == PORTAL_LOGIN_OK) {
                 ESP_LOGI(TAG, "强制登录成功，本机已授权");
                 last = PORTAL_LOGIN_OK;
             } else {
-                /* 门户已经明确回了“用户已在线”，这本身说明账号密码是对的。
-                   顶号失败只代表这次没能把旧会话顶掉，不能反过来判成密码错；
-                   按旧版本逻辑仍记为“已在线”，让上层完成今天任务并交给探测确认。 */
-                ESP_LOGW(TAG, "强制登录未成功（%d），但门户已确认账号在线，按已在线处理", frc);
-                last = PORTAL_LOGIN_ALREADY;
-            }
-        }
-
-        /* 有些版本的联通门户在“账号已在别处在线”时，不回「已在线」，
-           而是统一回「登录认证失败，用户名或密码错误！」。
-           这会把本来可以顶号成功的场景误判成密码错。凭据本身刚校验过，
-           密码加密和表单也没问题，于是这里补一次强制顶号：
-           顶号成功就按成功处理；顶号也失败，再保留原始错误，避免把真密码错掩盖掉。 */
-        if (last == PORTAL_LOGIN_FAILED && msg != NULL &&
-            (strstr(msg, "用户名或密码错误") != NULL || strstr(msg, "密码错误") != NULL)) {
-            char orig_msg[PORTAL_MAX_MSG];
-            strlcpy(orig_msg, msg, sizeof(orig_msg));
-            ESP_LOGW(TAG, "普通登录被判密码错，尝试强制顶号（可能是账号已在线）");
-            portal_login_t frc = portal_force_login(user, password, &ww, msg, msg_len);
-            if (frc == PORTAL_LOGIN_OK || frc == PORTAL_LOGIN_ALREADY) {
-                ESP_LOGI(TAG, "强制顶号成功，本机已授权");
-                last = PORTAL_LOGIN_OK;
-            } else {
-                strlcpy(msg, orig_msg, msg_len);
-                ESP_LOGW(TAG, "强制顶号也未成功（%d），保留原始错误", frc);
-                last = PORTAL_LOGIN_FAILED;
+                /* 【不再瞒成 ALREADY】顶号失败通常意味着本机没真正被授权
+                   （账号在别处在线、本 IP 没放行）。以前这里记 ALREADY 收工，
+                   上层 `ok = (OK || ALREADY)` 会当成成功，统计也不记失败，
+                   结果"看起来登录成功、其实没网"，靠后续 204 探测才发现。
+                   现在直接返回 FAILED，让上层走"注销→重登"兜底并计失败。
+                   直接 return，避免再落到下面"首次失败补顶号"重复顶一次。 */
+                ESP_LOGW(TAG, "强制登录未成功（%d），按失败处理，交给上层重试", frc);
+                return PORTAL_LOGIN_FAILED;
             }
         }
         /* 注：曾试过"某一位改成 9"的候选，但实测门户验证码只出 0-8
@@ -2202,12 +2143,16 @@ static portal_login_t portal_login_inner(const char *user, const char *password,
                      code, attempt + 1);
             continue;
         }
-        /* 网络错误（连接被重置 / 超时）不消耗验证码，也不说明凭据有问题：
-           立刻整轮重来一次，能救回"门户偶发断连"这一类失败。 */
-        if (last == PORTAL_LOGIN_NETERR && attempt < 3) {
-            ESP_LOGW(TAG, "登录请求网络失败（第 %d/4 次），500ms 后重来一轮", attempt + 1);
-            vTaskDelay(pdMS_TO_TICKS(500));
-            continue;
+        /* 首次提交失败且不属于明确的鉴权/错误码（无 Errorcode），也尝试一次顶号：
+           应对"账号在别处在线但门户只回普通失败"或残留会话导致本机未授权。 */
+        if (last == PORTAL_LOGIN_FAILED && attempt == 0 &&
+            (msg == NULL || strstr(msg, "Errorcode") == NULL)) {
+            ESP_LOGW(TAG, "首次登录失败且非鉴权错误，尝试顶号一次");
+            portal_login_t frc = portal_force_login(user, password, w, msg, msg_len);
+            if (frc == PORTAL_LOGIN_OK) {
+                ESP_LOGI(TAG, "补充顶号成功，本机已授权");
+                last = PORTAL_LOGIN_OK;
+            }
         }
         return last;
     }
@@ -2217,11 +2162,9 @@ portal_login_t portal_login(const char *user, const char *password,
                             const portal_wlan_t *w,
                             char *msg, size_t msg_len)
 {
-    portal_api_lock();
     s_login_busy = true;
     portal_login_t r = portal_login_inner(user, password, w, msg, msg_len);
     s_login_busy = false;
-    portal_api_unlock();
     return r;
 }
 
@@ -2287,17 +2230,4 @@ size_t portal_last_reply(const char **out)
         *out = s_last_reply;
     }
     return s_last_reply_len;
-}
-
-/* 调试用：直接 GET 一个门户 URL（例如 script.js），返回状态 200 时的正文长度。
-   供串口 HTTPGET 命令排查“设备与浏览器提交差异”。 */
-size_t portal_debug_get(const char *url, char *out, size_t cap)
-{
-    if (!url || !out || cap == 0) {
-        return 0;
-    }
-    size_t len = 0;
-    int st = http_request(url, HTTP_METHOD_GET, NULL, 0, false,
-                          out, cap, &len, NULL, 0);
-    return (st == 200) ? len : 0;
 }

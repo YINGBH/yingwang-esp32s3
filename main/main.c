@@ -90,8 +90,7 @@ typedef enum {
     SC_TRACKER,          /* 扫描页：手动扫一次 BLE 追踪标签 */
     SC_WEATHER,          /* 天气页：当前天气 + 3 天预报 */
     SC_QR,               /* 二维码页：WiFi / 仓库，短按 BOOT 切换 */
-    SC_WEB,
-    SC_PERF,             /* 性能页：MCU / WiFi / 内存 / 储存占用 */              /* 网页页：长按 BOOT 启停板载网页，启动后暂停其它后台 */
+    SC_WEB,              /* 网页页：长按 BOOT 启停板载网页，启动后暂停其它后台 */
     /* DDL / 课表已弃用：保留枚举只为旧数据兼容，不进翻页循环、不可跳转 */
     SC_DDL,
     SC_TT,
@@ -212,7 +211,6 @@ static int64_t  s_noise_until_ms = 0;         /* 提醒持续到这个时刻 */
    06:00~08:30 开 WiFi 做早间认证，屏幕低亮 10% 只显示 HH:MM；
    08:30 后恢复正常显示。 */
 static volatile bool     s_night_idle = false;
-static volatile bool     s_manual_wifi_off = false;  /* 串口/网页手动 WIFIOFF：白天别自动开回 */
 static volatile bool     s_sleep_screen_off = false; /* 22:00~06:00：强制息屏 */
 static volatile bool     s_morning_lite = false;     /* 06:00~08:30：早间低亮时间 */
 
@@ -410,22 +408,6 @@ static int check_interval_s(void)
         }
     }
     return APP_CHECK_INTERVAL_S;
-}
-
-/* 按检查周期睡眠，但每 500ms 看一眼 WiFi 状态。 */
-static void sleep_check_interval(void)
-{
-    bool was_connected = wifi_sta_connected();
-    bool had_ip = (wifi_sta_ip()[0] != '\0');
-    int total_ms = check_interval_s() * 1000;
-    for (int waited = 0; waited < total_ms; waited += 500) {
-        vTaskDelay(pdMS_TO_TICKS(500));
-        bool now_connected = wifi_sta_connected();
-        bool has_ip = (wifi_sta_ip()[0] != '\0');
-        if (now_connected != was_connected || has_ip != had_ip) {
-            return;
-        }
-    }
 }
 
 /* 低电量：剩余时间 ≤ batt_low_min（默认 15 分钟）且没在充电 */
@@ -2112,159 +2094,6 @@ static void render_sys(void)
     }
 }
 
-/* ---------------------------------------------------------------- 性能页 */
-/* MCU / WiFi / 内存 / 储存占用：只读采样，不截屏、不做文件上传 */
-/* 与网页端一致的深色卡片配色（RGB565） */
-static const uint16_t UI_BG     = RGB565(10, 13, 18);
-static const uint16_t UI_SURF   = RGB565(18, 25, 34);
-static const uint16_t UI_LINE   = RGB565(34, 48, 61);
-static const uint16_t UI_TEXT   = RGB565(230, 237, 245);
-static const uint16_t UI_MUTED  = RGB565(143, 161, 179);
-static const uint16_t UI_ACCENT = RGB565(94, 234, 212);
-static const uint16_t UI_AMBER  = RGB565(251, 191, 36);
-static const uint16_t UI_ROSE   = RGB565(251, 113, 133);
-
-static void draw_perf_card(int x, int y, int w, int h)
-{
-    bsp_display_fill_rect(x, y, w, h, UI_SURF);
-    bsp_display_rect(x, y, w, h, UI_LINE);
-    bsp_display_fill_rect(x + 8, y + 8, 24, 3, UI_ACCENT);
-}
-
-static void draw_perf_progress(int x, int y, int w, int pct, uint16_t color)
-{
-    if (pct < 0) pct = 0;
-    if (pct > 100) pct = 100;
-    bsp_display_fill_rect(x, y, w, 4, UI_LINE);
-    bsp_display_fill_rect(x, y, w * pct / 100, 4, color);
-}
-
-/* 画 WiFi 信号 5 格竖条 */
-static void draw_perf_signal(int y, int rssi)
-{
-    int level = 0;
-    if (rssi >= -55) level = 5;
-    else if (rssi >= -65) level = 4;
-    else if (rssi >= -75) level = 3;
-    else if (rssi >= -85) level = 2;
-    else level = 1;
-    for (int i = 0; i < 5; i++) {
-        int h = 4 + i * 4;
-        bsp_display_fill_rect(202 + i * 7, y + 20 - h, 5, h,
-                              i < level ? UI_ACCENT : UI_LINE);
-    }
-}
-
-/* ---------------------------------------------------------------- 性能页 */
-/* MCU / WiFi / 内存 / 储存占用：与网页端一致的深色卡片式可视化 UI */
-/* ---------------------------------------------------------------- 性能页 */
-/* MCU / WiFi / 内存 / 储存占用：与网页端一致的深色卡片式可视化 UI */
-/* ---------------------------------------------------------------- 性能页 */
-/* MCU / WiFi / 内存 / 储存占用：与网页端一致的深色卡片式可视化 UI */
-static void render_perf(void)
-{
-    char buf[96];
-    bsp_display_fill_rect(0, 0, 240, 240, UI_BG);
-
-    esp_chip_info_t chip;
-    esp_chip_info(&chip);
-    uint32_t cpu_mhz = CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ;
-
-    UBaseType_t nt = uxTaskGetNumberOfTasks();
-    static TaskStatus_t ts[24];
-    UBaseType_t ntask = uxTaskGetSystemState(ts, 24, NULL);
-    uint64_t run_total = 0;
-    for (UBaseType_t i = 0; i < ntask; i++) {
-        run_total += ts[i].ulRunTimeCounter;
-    }
-    uint64_t idle_run = 0;
-    for (UBaseType_t i = 0; i < ntask; i++) {
-        if (ts[i].pcTaskName && strncmp(ts[i].pcTaskName, "IDLE", 4) == 0) {
-            idle_run += ts[i].ulRunTimeCounter;
-        }
-    }
-    int cpu_pct = run_total ? (int)(100 - idle_run * 100 / run_total) : 0;
-
-    size_t heap_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
-    size_t heap_min  = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL);
-    size_t heap_max  = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
-    size_t heap_total= heap_caps_get_total_size(MALLOC_CAP_INTERNAL);
-    int mem_pct = heap_total ? (int)((heap_total - heap_free) * 100 / heap_total) : 0;
-
-    size_t ps_free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
-    size_t ps_total= heap_caps_get_total_size(MALLOC_CAP_SPIRAM);
-    int ps_pct = ps_total ? (int)((ps_total - ps_free) * 100 / ps_total) : 0;
-
-    uint32_t flash_size = 0;
-    esp_flash_get_size(NULL, &flash_size);
-    const esp_partition_t *run = esp_ota_get_running_partition();
-    int flash_pct = (flash_size && run) ? (int)(run->size * 100 / flash_size) : 0;
-
-    bool conn = wifi_sta_connected();
-    int rssi = conn ? wifi_sta_rssi() : -90;
-
-    /* ---- 顶部标题与状态胶囊 ---- */
-    bsp_display_text(10, 4, "PERFORMANCE", UI_MUTED, UI_BG, 1);
-    bsp_display_text(10, 14, "性能", UI_TEXT, UI_BG, 2);
-    uint16_t stc = UI_ACCENT;
-    const char *st = state_text(s_state, &stc);
-    bsp_display_fill_rect(166, 14, 64, 22, stc);
-    bsp_display_text(172, 18, st, UI_BG, stc, 1);
-
-    /* ---- 2x2 KPI 卡片：加大留白，避免字号挤压 ---- */
-    int cw = 108, x1 = 8, x2 = 124;
-    int y1 = 50, h1 = 72;
-    int y2 = 126, h2 = 72;
-
-    draw_perf_card(x1, y1, cw, h1);
-    bsp_display_text(x1 + 8, y1 + 10, "MCU 240M", UI_MUTED, UI_SURF, 1);
-    snprintf(buf, sizeof(buf), "%d%%", cpu_pct);
-    bsp_display_text(x1 + 8, y1 + 28, buf,
-                     cpu_pct > 80 ? UI_ROSE : UI_ACCENT, UI_SURF, 2);
-    draw_perf_progress(x1 + 8, y1 + h1 - 10, cw - 16, cpu_pct,
-                       cpu_pct > 80 ? UI_ROSE : UI_ACCENT);
-
-    draw_perf_card(x2, y1, cw, h1);
-    snprintf(buf, sizeof(buf), "MEM 低%uK", (unsigned)(heap_min / 1024));
-    bsp_display_text(x2 + 8, y1 + 10, buf, UI_MUTED, UI_SURF, 1);
-    snprintf(buf, sizeof(buf), "%uK", (unsigned)(heap_free / 1024));
-    bsp_display_text(x2 + 8, y1 + 28, buf, UI_ACCENT, UI_SURF, 2);
-    draw_perf_progress(x2 + 8, y1 + h1 - 10, cw - 16, mem_pct,
-                       mem_pct > 80 ? UI_ROSE : UI_ACCENT);
-
-    draw_perf_card(x1, y2, cw, h2);
-    bsp_display_text(x1 + 8, y2 + 10, "PSRAM 空闲", UI_MUTED, UI_SURF, 1);
-    snprintf(buf, sizeof(buf), "%.1fM", (double)ps_free / 1048576.0);
-    bsp_display_text(x1 + 8, y2 + 28, buf, UI_TEXT, UI_SURF, 2);
-    draw_perf_progress(x1 + 8, y2 + h2 - 10, cw - 16, ps_pct, UI_ACCENT);
-
-    draw_perf_card(x2, y2, cw, h2);
-    snprintf(buf, sizeof(buf), "FLASH %uM", (unsigned)(flash_size / (1024 * 1024)));
-    bsp_display_text(x2 + 8, y2 + 10, buf, UI_MUTED, UI_SURF, 1);
-    snprintf(buf, sizeof(buf), "%d%%", flash_pct);
-    bsp_display_text(x2 + 8, y2 + 28, buf, UI_TEXT, UI_SURF, 2);
-    draw_perf_progress(x2 + 8, y2 + h2 - 10, cw - 16, flash_pct, UI_ACCENT);
-
-    /* ---- 底部 WiFi 卡片：单独留出两行空间 ---- */
-    int wy = 200, wh = 38;
-    draw_perf_card(8, wy, 224, wh);
-    bsp_display_text(16, wy + 6, "WiFi", UI_MUTED, UI_SURF, 1);
-    if (conn) {
-        text_clip_px(wifi_sta_ssid(), buf, sizeof(buf), 80, 1);
-    } else {
-        snprintf(buf, sizeof(buf), "未连接");
-    }
-    bsp_display_text(48, wy + 6, buf, conn ? UI_TEXT : UI_MUTED, UI_SURF, 1);
-    draw_perf_signal(wy + 2, rssi);
-    if (conn) {
-        bsp_display_text(16, wy + 20, wifi_sta_ip(), UI_MUTED, UI_SURF, 1);
-        snprintf(buf, sizeof(buf), "%d dBm", rssi);
-        bsp_display_text(140, wy + 20, buf, UI_ACCENT, UI_SURF, 1);
-    } else {
-        bsp_display_text(16, wy + 20, "WiFi 未连接", UI_AMBER, UI_SURF, 1);
-    }
-}
-
 /* UTF-8 字符字节数（只处理 1/2/3/4 字节常见情况） */
 static int utf8_bytes(unsigned char c)
 {
@@ -3486,7 +3315,14 @@ static void ui_task(void *arg)
         night_lite_sync();      /* 夜间关 WiFi 时同步进入/退出极简时钟 */
         int sc = s_screen;
 
-        /* 网页专注模式不随屏幕页切换自动关闭；只由长按 BOOT / 串口 WEB 显式关闭。 */
+        /* 离开网页页自动关闭专注模式，避免忘记关闭导致其它后台一直暂停 */
+        if (s_web_mode && sc != SC_WEB) {
+            webui_stop();
+            s_web_mode = false;
+            time_weather_set_paused(false);
+            s_force_redraw = true;
+            ESP_LOGW(TAG, "离开网页页：自动关闭网页并恢复后台");
+        }
 
         if (sc == SC_CAPTCHA) {
             /* 验证码界面由回调自己画，这里不动。
@@ -3738,9 +3574,6 @@ static void ui_task(void *arg)
             break;
         case SC_TT:
             render_tt();
-            break;
-        case SC_PERF:
-            render_perf();
             break;
         case SC_WEB:
             render_web();
@@ -4335,7 +4168,6 @@ void app_wifi_night(bool on)
 {
     if (on) {
         s_night_idle = true;
-        s_manual_wifi_off = true;      /* 手动关：白天不自动开回 */
         s_night_lite_req = false;
         s_morning_lite = false;
         s_sleep_screen_off = true;
@@ -4347,7 +4179,6 @@ void app_wifi_night(bool on)
         set_state(ST_NIGHT, "夜间休眠（息屏）");
     } else {
         s_night_idle = false;
-        s_manual_wifi_off = false;
         s_night_lite_req = false;
         s_morning_lite = false;
         s_sleep_screen_off = false;
@@ -4380,15 +4211,6 @@ void app_force_auth(void)
        现在直接用当前连接去做认证；真需要重连时由下面的等待逻辑处理。 */
     app_state_request(APP_ACT_RETRY);
     ESP_LOGW(TAG, "收到强制认证请求（不断开 WiFi，直接认证）");
-}
-
-/* 串口 AUTHFULL：完整走一遍门户登录。当前强制认证路径本来就会完整提交，
-   这里保留独立入口，避免 usb_console 链接不到符号。 */
-void app_force_login_full(void)
-{
-    s_force_auth = true;
-    app_state_request(APP_ACT_RETRY);
-    ESP_LOGW(TAG, "收到完整强制登录请求");
 }
 
 /* 价签刷新方式（实验开关）：0 整屏 01 01 / 1 局部 01 00。
@@ -4918,15 +4740,40 @@ static bool do_login_round(const portal_wlan_t *w)
     portal_login_t r = portal_login(cfg.user, cfg.password, w, msg, sizeof(msg));
     bool ok = (r == PORTAL_LOGIN_OK || r == PORTAL_LOGIN_ALREADY);
 
+    /* 兜底：登录被拒（含“已在线”顶号失败 / Errorcode 20 / 服务器拒绝）
+       → 先注销本出口 IP 的会话（官方“下线”按钮走的就是 portalLogout），
+         再完整重登一次。同一 IP 下清掉旧会话后重登，可避开跨 IP 抢占。 */
+    if (!ok && r == PORTAL_LOGIN_FAILED) {
+        char lmsg[PORTAL_MAX_MSG] = {0};
+        ESP_LOGW(TAG, "登录被拒，兜底：注销本机会话后重登");
+        portal_login_t lr = portal_logout(w, cfg.user, lmsg, sizeof(lmsg));
+        ESP_LOGW(TAG, "兜底注销结果=%d msg=%s", (int) lr, lmsg[0] ? lmsg : "(无)");
+        vTaskDelay(pdMS_TO_TICKS(4000));
+        msg[0] = '\0';
+        r = portal_login(cfg.user, cfg.password, w, msg, sizeof(msg));
+        ok = (r == PORTAL_LOGIN_OK);
+        ESP_LOGW(TAG, "兜底重登结果=%d %s", (int) r, ok ? "成功" : "仍失败");
+    }
+
     login_note_result(ok);
     if (ok) {
-        /* 强制登录（AUTH 命令 / BOOT 三连按）不经过探测的"离线→在线"判断，
-           原来这种情况统计里不记，出现"明明登录成功但今日成功 0"。
-           这里补记一次，60 秒内不重复。 */
+        /* 只有"真成功"才计入成功统计，避免"账号已在线"虚高：
+           - PORTAL_LOGIN_OK（真提交成功 / 顶号成功）直接记；
+           - PORTAL_LOGIN_ALREADY 需实测能取到出口 IP，证明确实联网才记。 */
         int64_t okms = esp_timer_get_time() / 1000;
-        if (okms - s_last_ok_ms > 60000) {
+        /* 首次（尤其开机 60 秒内）也必须记：s_last_ok_ms 初值 0 不能挡住 */
+        if (s_last_ok_ms == 0 || okms - s_last_ok_ms > 60000) {
             s_last_ok_ms = okms;
-            stats_note_ok();
+            bool real_ok = (r == PORTAL_LOGIN_OK);
+            if (!real_ok) {
+                char pip[32] = {0};
+                real_ok = portal_get_public_ip(pip, sizeof(pip));
+                ESP_LOGW(TAG, "账号已在线，实测出口 IP=%s，%s计入成功",
+                         real_ok ? pip : "取不到", real_ok ? "" : "不");
+            }
+            if (real_ok) {
+                stats_note_ok();
+            }
             s_was_online = true;
         }
     }
@@ -5134,6 +4981,7 @@ static void night_wifi_task(void *arg)
             int hour = t.tm_hour;
             int minute = t.tm_min;
             /* 22:00~06:00 关 WiFi + 息屏；06:00~08:30 早间低亮只显示时间 */
+            /* 06:00 开网，夜间完全关闭 WiFi */
             bool night = (hour >= 22) || (hour < 6);
             bool morning = (hour >= 6 && hour <= 8 &&
                             !(hour == 8 && minute >= 30));
@@ -5141,7 +4989,6 @@ static void night_wifi_task(void *arg)
             if (night) {
                 if (!s_night_idle) {
                     s_night_idle = true;
-                    s_manual_wifi_off = false;     /* 自动夜间：早上要能自己开回 */
                     s_night_lite_req = false;      /* 这一段不显示时间，直接息屏 */
                     s_morning_lite = false;
                     s_sleep_screen_off = true;
@@ -5150,41 +4997,25 @@ static void night_wifi_task(void *arg)
                         xTaskNotifyGive(s_ui_task_h);
                     }
                     wifi_sta_power(false);
-                    app_evt_add(APP_EVT_NET_OFF, 0);
                     set_state(ST_NIGHT, "夜间休眠（息屏）");
                     ESP_LOGW(TAG, "22:00~06:00 省电：关闭 WiFi，屏幕息屏");
                 }
                 morning_sync_done = false;
             } else {
-                /* 白天：如果夜里关过网，这里重新打开。
-                   手动 WIFIOFF 例外——用户明确关的，白天不要偷偷开回；
-                   手动关也不该把屏幕锁在"息屏"，所以标志一起清掉。 */
+                /* 白天：如果夜里关过网，这里重新打开 */
                 if (s_night_idle) {
-                    if (s_manual_wifi_off) {
-                        /* 保持"手动关网"状态，只把息屏解开，别让屏幕一直黑着；
-                           s_night_idle 继续为真，主循环就不会拿关着的 WiFi 去探测。 */
-                        if (s_sleep_screen_off) {
-                            s_sleep_screen_off = false;
-                            s_night_lite_req = false;
-                            if (s_ui_task_h != NULL) {
-                                xTaskNotifyGive(s_ui_task_h);
-                            }
-                            ESP_LOGI(TAG, "手动关网保持中：白天不自动开 WiFi（WIFION 恢复）");
-                        }
-                    } else {
-                        s_night_idle = false;
-                        s_sleep_screen_off = false;
-                        s_night_lite_req = false;
-                        s_morning_lite = false;
-                        night_lite_wake_set(0);
-                        if (s_ui_task_h != NULL) {
-                            xTaskNotifyGive(s_ui_task_h);
-                        }
-                        wifi_sta_power(true);
-                        ESP_LOGW(TAG, "06:00 到了：重新打开 WiFi，等联网后自动认证");
-                        app_evt_add(APP_EVT_NET_ON, 0);
-                        set_state(ST_WIFI, "早上开网");
+                    s_night_idle = false;
+                    s_sleep_screen_off = false;
+                    s_night_lite_req = false;
+                    s_morning_lite = false;
+                    night_lite_wake_set(0);
+                    if (s_ui_task_h != NULL) {
+                        xTaskNotifyGive(s_ui_task_h);
                     }
+                    wifi_sta_power(true);
+                    ESP_LOGW(TAG, "06:00 到了：重新打开 WiFi，等联网后自动认证");
+                    app_evt_add(APP_EVT_NET_ON, 0);
+                    set_state(ST_WIFI, "早上开网");
                 }
                 /* 06:00~08:30：低亮 10% 只显示 HH:MM；08:30 后恢复 */
                 if (morning != s_morning_lite) {
@@ -5205,6 +5036,65 @@ static void night_wifi_task(void *arg)
                     }
                     ESP_LOGI(TAG, "早上 6 点：只对时，天气交给 8 点那次");
                     /* 天气改成每天 8 点全量拉，这里不再重复请求 */
+                }
+
+                /* 6 点开网后自检兜底：
+                   06:05 仍未联网 → 彻底重启 WiFi；06:10 仍未联网 → 软复位，今天只做一次。
+                   注意：esp_restart 会把 .bss 清零，普通 static 标记活不过重启，
+                   于是每次重启后条件再次成立 → 每 2.5 分钟重启一次直到 7 点
+                   （路由器也夜里断电时就是重启风暴，把真正的关联机会全吃掉）。
+                   所以「今天已软复位过」改用 RTC 保留内存 + 日期标记：
+                   跨 esp_restart 保留，冷启动用 magic 判无效，第二天日期变了自动失效。 */
+                {
+#define PRE6_MAGIC 0x50524536u
+                    static bool s_pre6_wifi_done = false;
+                    RTC_NOINIT_ATTR static uint32_t s_pre6_magic;
+                    RTC_NOINIT_ATTR static uint32_t s_pre6_day;
+                    uint32_t today6 = (uint32_t) (t.tm_year + 1900) * 10000u
+                                      + (uint32_t) (t.tm_mon + 1) * 100u
+                                      + (uint32_t) t.tm_mday;
+                    bool rebooted_today = (s_pre6_magic == PRE6_MAGIC &&
+                                           s_pre6_day == today6);
+
+                    /* 【无网场景】先看目标 AP 到底在不在附近。
+                       reason=15（4-way 握手超时）很多时候不是板子的问题，
+                       而是路由器还没上电 / 还没把 WiFi 起来 —— 这时硬重启、
+                       甚至整机重启都毫无意义，只会打断仅有的关联机会、刷屏。
+                       只有"AP 确实在附近（有真实 rssi）却连不上"才值得动手。
+                       rssi 三个特殊值 -125/126/127 都算"看不见"。 */
+                    const app_settings_t *cf6 = config_store_get();
+                    int8_t rs6 = wifi_sta_target_rssi(cf6->wifi_ssid);
+                    bool ap_visible = (rs6 > WIFI_RSSI_BUSY);
+
+                    if (hour == 6 && minute >= 5 && minute < 10 &&
+                        !s_pre6_wifi_done && !wifi_sta_connected()) {
+                        s_pre6_wifi_done = true;
+                        if (!ap_visible) {
+                            ESP_LOGW(TAG, "06:05 自检：看不到目标 AP（rssi=%d），"
+                                          "多半路由器还没上电，跳过硬重启，安静等", rs6);
+                        } else {
+                            ESP_LOGW(TAG, "06:05 自检：AP 在附近（rssi=%d）但未联网，彻底重启 WiFi", rs6);
+                            wifi_sta_hard_restart();
+                        }
+                    }
+                    if (hour == 6 && minute == 10 &&
+                        !rebooted_today && !wifi_sta_connected()) {
+                        if (!ap_visible) {
+                            /* 不置 rebooted_today：等 AP 出现后仍有"软复位一次"的机会 */
+                            ESP_LOGW(TAG, "06:10 自检：仍然看不到目标 AP，"
+                                          "重启也连不上，不重启，继续等");
+                        } else {
+                            s_pre6_magic = PRE6_MAGIC;
+                            s_pre6_day = today6;
+                            ESP_LOGW(TAG, "06:10 自检：AP 在附近（rssi=%d）仍未联网，"
+                                          "软复位兜底（今天只做一次）", rs6);
+                            vTaskDelay(pdMS_TO_TICKS(3000));
+                            esp_restart();
+                        }
+                    }
+                    if (hour >= 7) {
+                        s_pre6_wifi_done = false;   /* 硬重启标记是普通 static，跨重启无所谓 */
+                    }
                 }
             }
         }
@@ -5685,10 +5575,8 @@ void app_main(void)
             }
             /* 夜间 WiFi 本来就是固件主动关的，别在早上开网后误报一次掉线统计 */
             was_connected = false;
-            /* 夜间屏幕 30 秒才刷一次，但必须能被 WIFION 立刻唤醒。 */
-            for (int i = 0; i < 60 && s_night_idle; i++) {
-                vTaskDelay(pdMS_TO_TICKS(500));
-            }
+            /* 夜间屏幕 30 秒才刷一次，主循环也没必要 5 秒醒一次 */
+            vTaskDelay(pdMS_TO_TICKS(30000));
             continue;
         }
 
@@ -5766,13 +5654,14 @@ void app_main(void)
                 vTaskDelay(pdMS_TO_TICKS(300));
                 esp_restart();
             }
-            if (hblock < 20000 && !esl_busy) {
+            if (hblock < 12000 && !esl_busy) {   /* 原 20000：正常水位就在 15~19K，等于长期踩线必被误杀 */
                 if (frag_since == 0) {
                     frag_since = tnow;
-                } else if (tnow - frag_since > 5 * 60 * 1000) {
-                    ESP_LOGE(TAG, "内存碎片：最大连续块只剩 %u 字节（5 分钟未恢复），重启板子",
+                } else if (tnow - frag_since > 10 * 60 * 1000) {
+                    ESP_LOGE(TAG, "内存碎片：最大连续块只剩 %u 字节（10 分钟未恢复），重启板子",
                              (unsigned) hblock);
-                    vTaskDelay(pdMS_TO_TICKS(300));
+                    /* 多等 800ms 让 flog 落盘，否则事后查不到"是谁重启的" */
+                    vTaskDelay(pdMS_TO_TICKS(800));
                     esp_restart();
                 }
             } else {
@@ -5825,8 +5714,8 @@ void app_main(void)
                 s_wifi_down_ms = 0;
             } else if (s_wifi_down_ms == 0) {
                 s_wifi_down_ms = nm;
-            } else if (nm - s_wifi_down_ms >= 30 * 60 * 1000) {
-                ESP_LOGE(TAG, "早上 30 分钟没真正联网（%s），硬重启 WiFi 再试",
+            } else if (nm - s_wifi_down_ms >= 8 * 60 * 1000) {
+                ESP_LOGE(TAG, "早上 8 分钟没真正联网（%s），硬重启 WiFi 再试",
                          ip_ok ? "有 IP 但外网不通" : "没拿到 IP");
                 wifi_sta_hard_restart();
                 s_wifi_down_ms = nm;       /* 再来一轮 30 分钟 */
@@ -5981,21 +5870,17 @@ void app_main(void)
         }
 
         /* 按时间看门狗：只要"有 IP 但连续 N 分钟探测不成功"就动手，
-           不再依赖探测返回的具体类型（以前卡在"检测中"就不会触发）。
-           N 从 3 分钟放宽到 10 分钟（DNS 连败时 15 分钟）：WiFi稳定性-BUG报告
-           里的 W-2 实测证明，3 分钟会把 DNS/外网抖动误判成 WiFi 故障，
-           重连风暴反而触发 AP 限流（reason=2/4/203）。 */
+           不再依赖探测返回的具体类型（以前卡在"检测中"就不会触发） */
         {
             int64_t nowm = esp_timer_get_time() / 1000;
             if (s_last_ok_probe_ms == 0) {
                 s_last_ok_probe_ms = nowm;
             }
             int64_t no_ok_ms = nowm - s_last_ok_probe_ms;
-            int64_t limit_ms = (s_dns_fail_n > 0 ? 15 : 10) * 60 * 1000;
-            if (wifi_sta_ip()[0] != '\0' && no_ok_ms > limit_ms) {
-                ESP_LOGE(TAG, "已 %lld 秒没有探测成功，主动重连 WiFi（阈值 %d 分钟）",
-                         (long long) (no_ok_ms / 1000), (int) (limit_ms / 60000));
-                s_last_ok_probe_ms = nowm;      /* 再来一轮 */
+            if (wifi_sta_ip()[0] != '\0' && no_ok_ms > 3 * 60 * 1000) {
+                ESP_LOGE(TAG, "已 %lld 秒没有探测成功，主动重连 WiFi",
+                         (long long) (no_ok_ms / 1000));
+                s_last_ok_probe_ms = nowm;      /* 再来一轮 3 分钟 */
                 s_stuck_cnt++;
                 /* 只重连，不重启：
                    重启会让板子陷入"刚连上又重启"的循环，反而永远连不上。 */
@@ -6192,7 +6077,8 @@ void app_main(void)
             if (first_online) {
                 s_was_online = true;
                 int64_t now_ms = esp_timer_get_time() / 1000;
-                if (now_ms - s_last_ok_ms > 60000) {
+                /* 开机 60 秒内就探到在线也要记：s_last_ok_ms 初值 0 不能挡住 */
+                if (s_last_ok_ms == 0 || now_ms - s_last_ok_ms > 60000) {
                     s_last_ok_ms = now_ms;
                     stats_note_ok();
                 }
@@ -6231,7 +6117,7 @@ void app_main(void)
                     }
                 }
             }
-            sleep_check_interval();
+            vTaskDelay(pdMS_TO_TICKS(check_interval_s() * 1000));
             continue;
         }
 
@@ -6292,14 +6178,14 @@ void app_main(void)
         if (!in_daily_login_window() && !s_force_auth) {
             s_hold_state = true;
             set_state(ST_ERROR, "非认证时段");
-            sleep_check_interval();
+            vTaskDelay(pdMS_TO_TICKS(check_interval_s() * 1000));
             continue;
         }
         if (login_backoff_active()) {
             /* 退避中：只显示状态，不再提交，等退避时间到 */
             s_hold_state = true;
             set_state(ST_ERROR, "登录失败，退避中");
-            sleep_check_interval();
+            vTaskDelay(pdMS_TO_TICKS(check_interval_s() * 1000));
             continue;
         }
         set_state(ST_LOGIN, w.wlan_ac_ip);
@@ -6327,7 +6213,7 @@ void app_main(void)
             s_hold_state = false;
             set_state(ST_ONLINE, wifi_sta_ip());
             time_weather_refresh();     /* 刚联网，顺手更新天气 */
-            sleep_check_interval();
+            vTaskDelay(pdMS_TO_TICKS(check_interval_s() * 1000));
         } else {
             fail_streak++;
             s_was_online = false;
