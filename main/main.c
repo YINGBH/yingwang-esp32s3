@@ -5295,6 +5295,12 @@ static void daily_login_check(void)
 void app_main(void)
 {
     logring_start();       /* 越早越好：后面的日志都能留住 */
+    /* 网络底层错误刷屏（DNS 202 / select timeout / TLS 连接失败）不代表固件故障，
+       我们已用 W 级「探测失败(-1)」做摘要。实测一夜能刷 3500 条这种 E 级日志，
+       把真正有用的信息全冲掉、还挤占 flog 环容量，所以在这里压掉它们。 */
+    esp_log_level_set("esp-tls", ESP_LOG_NONE);
+    esp_log_level_set("transport_base", ESP_LOG_NONE);
+    esp_log_level_set("HTTP_CLIENT", ESP_LOG_NONE);
     ESP_LOGW(TAG, "复位原因：%s（code=%d）",
              app_reset_text((int) esp_reset_reason()), (int) esp_reset_reason());
 #if BTN_SCAN_MODE
