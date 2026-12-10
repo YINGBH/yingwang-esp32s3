@@ -114,8 +114,29 @@ static const portal_profile_t s_profiles[] = {
         .logout_path = NULL,
         .redirect_path = NULL,
         .captcha_required = false,
-        .note = "公开项目称理论上支持所有锐捷系统；字段未公开固化，需现场抓包确认",
+        .note = "公开项目称理论上支持所有锐捷系统；字段未公开固化，需现场抓包确认。"
+                "已知字段时可用 custom profile 直接接入",
         .source_url = "https://github.com/Gloridust/RuijieWIFI-AutoLogin",
+    },
+    {
+        .id = "custom",
+        .name = "自定义学校（任意门户）",
+        .school = "任意",
+        .isp = "任意",
+        .family = PORTAL_FAMILY_CUSTOM,
+        .crypto = PORTAL_CRYPT_NONE,
+        .state = PORTAL_ADAPTER_READY,
+        .probe_url = "http://connectivitycheck.platform.hicloud.com/generate_204",
+        .index_path = NULL,
+        .captcha_path = NULL,
+        .login_path = NULL,
+        .force_path = NULL,
+        .logout_path = NULL,
+        .redirect_path = NULL,
+        .captcha_required = false,
+        .note = "填 custom_url + custom_body 模板即可接入任意门户；明文提交，"
+                "只适合校园内网/HTTP 门户；占位符 {user} {pwd} {userip} {acip} {ssid}",
+        .source_url = "见 docs/多学校框架.md 的「自定义学校」一节",
     },
 };
 

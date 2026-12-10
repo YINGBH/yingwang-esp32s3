@@ -26,6 +26,7 @@ typedef enum {
     PORTAL_FAMILY_EPORTAL,        /* Dr.COM / ePortal JSONP（SCUT 等） */
     PORTAL_FAMILY_SRUN,           /* 深澜 srun challenge/login（CUP 等） */
     PORTAL_FAMILY_RUIJIE,         /* 锐捷 Web 认证 */
+    PORTAL_FAMILY_CUSTOM,         /* 用户自定义：任意门户，参数在配置里填 */
     PORTAL_FAMILY_UNKNOWN
 } portal_family_t;
 

@@ -124,6 +124,18 @@ esp_err_t config_store_init(const app_settings_t *defaults)
             copy_str(s_cfg.portal_profile, sizeof(s_cfg.portal_profile),
                      s_defaults.portal_profile[0] ? s_defaults.portal_profile : "tyut_unicom");
         }
+        /* 自定义学校：url/ok/fail 空 = 未配置（保留空，界面据此判断），
+           method/body 空则补默认，避免旧 blob 升级后模板是空串 */
+        if (s_cfg.portal_custom_method[0] == '\0') {
+            copy_str(s_cfg.portal_custom_method, sizeof(s_cfg.portal_custom_method),
+                     s_defaults.portal_custom_method[0] ? s_defaults.portal_custom_method
+                                                        : "POST");
+        }
+        if (s_cfg.portal_custom_body[0] == '\0') {
+            copy_str(s_cfg.portal_custom_body, sizeof(s_cfg.portal_custom_body),
+                     s_defaults.portal_custom_body[0] ? s_defaults.portal_custom_body
+                     : "userName={user}&passwd={pwd}&wlanAcIp={acip}&wlanUserIp={userip}");
+        }
         s_from_nvs = true;
         /* SSID 不进日志：日志会被诊断页、截图和 issue 带出去，SSID 里常带人名 */
         ESP_LOGI(TAG, "已从 NVS 加载配置（WiFi: %.3s***，静态IP: %s）",

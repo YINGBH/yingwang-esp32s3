@@ -2221,6 +2221,178 @@ static const portal_family_adapter_t s_wlan_adapter = {
     .login  = wlan_adapter_login,
 };
 
+/* ---------------------------------------------------------------------------
+ * custom profile：任意学校兜底通道
+ *
+ * portal 组件不依赖 config_store，参数由 main / 串口 / 网页通过
+ * portal_set_custom() 注入，内部只留一份副本。
+ *
+ * 判定顺序（避免"失败关键字里含成功关键字"这类坑）：
+ *   1) 响应命中 fail 关键字 -> FAILED
+ *   2) 响应命中 ok   关键字 -> OK
+ *   3) 都没配/没命中     -> 用 generate_204 验证是否已放行
+ * ------------------------------------------------------------------------- */
+static char s_custom_url[192];
+static char s_custom_method[8];
+static char s_custom_body[512];
+static char s_custom_ok[96];
+static char s_custom_fail[96];
+static portMUX_TYPE s_custom_lock = portMUX_INITIALIZER_UNLOCKED;
+
+void portal_set_custom(const char *url, const char *method,
+                       const char *body, const char *ok, const char *fail)
+{
+    portENTER_CRITICAL(&s_custom_lock);
+    strlcpy(s_custom_url, url ? url : "", sizeof(s_custom_url));
+    strlcpy(s_custom_method, (method && method[0]) ? method : "POST",
+            sizeof(s_custom_method));
+    strlcpy(s_custom_body, body ? body : "", sizeof(s_custom_body));
+    strlcpy(s_custom_ok, ok ? ok : "", sizeof(s_custom_ok));
+    strlcpy(s_custom_fail, fail ? fail : "", sizeof(s_custom_fail));
+    portEXIT_CRITICAL(&s_custom_lock);
+
+    ESP_LOGI(TAG, "custom 门户参数已更新（URL %s）",
+             s_custom_url[0] != '\0' ? "已配置" : "未配置");
+}
+
+/* 把 {user} {pwd} {userip} {acip} {ssid} 展开；空间不足返回 false */
+static bool custom_tpl_expand(const char *tpl, const char *user,
+                              const char *pwd, const portal_wlan_t *w,
+                              char *out, size_t cap)
+{
+    size_t o = 0;
+    for (size_t i = 0; tpl[i] != '\0'; ) {
+        const char *rep = NULL;
+        size_t skip = 0;
+
+        if (strncmp(tpl + i, "{user}", 6) == 0) {
+            rep = user != NULL ? user : "";  skip = 6;
+        } else if (strncmp(tpl + i, "{pwd}", 5) == 0) {
+            rep = pwd != NULL ? pwd : "";    skip = 5;
+        } else if (w != NULL && strncmp(tpl + i, "{userip}", 8) == 0) {
+            rep = w->wlan_user_ip;           skip = 8;
+        } else if (w != NULL && strncmp(tpl + i, "{acip}", 6) == 0) {
+            rep = w->wlan_ac_ip;             skip = 6;
+        } else if (w != NULL && strncmp(tpl + i, "{ssid}", 6) == 0) {
+            rep = w->ssid;                   skip = 6;
+        }
+
+        if (rep == NULL) {
+            if (o + 1 >= cap) { return false; }
+            out[o++] = tpl[i++];
+            continue;
+        }
+        size_t n = strlen(rep);
+        if (o + n >= cap) { return false; }
+        memcpy(out + o, rep, n);
+        o += n;
+        i += skip;
+    }
+    out[o] = '\0';
+    return true;
+}
+
+static int custom_adapter_login(const portal_profile_t *pf, const char *user,
+                                const char *password, const void *wlan,
+                                char *msg, size_t msg_len)
+{
+    (void) pf;
+
+    char url[192], method[8], body[512], ok[96], fail[96];
+    portENTER_CRITICAL(&s_custom_lock);
+    strlcpy(url, s_custom_url, sizeof(url));
+    strlcpy(method, s_custom_method, sizeof(method));
+    strlcpy(body, s_custom_body, sizeof(body));
+    strlcpy(ok, s_custom_ok, sizeof(ok));
+    strlcpy(fail, s_custom_fail, sizeof(fail));
+    portEXIT_CRITICAL(&s_custom_lock);
+
+    if (url[0] == '\0') {
+        if (msg != NULL && msg_len > 0) {
+            snprintf(msg, msg_len, "custom profile 未配置 URL（SET custom_url=...）");
+        }
+        ESP_LOGW(TAG, "custom profile 缺少 URL，拒绝登录");
+        return PORTAL_LOGIN_NETERR;
+    }
+
+    char *form = malloc(1024);
+    char *full = malloc(1280);
+    char *resp = malloc(4096);
+    if (form == NULL || full == NULL || resp == NULL) {
+        free(form); free(full); free(resp);
+        if (msg != NULL && msg_len > 0) { snprintf(msg, msg_len, "内存不足"); }
+        return PORTAL_LOGIN_NETERR;
+    }
+
+    int ret = PORTAL_LOGIN_NETERR;
+    resp[0] = '\0';
+
+    if (!custom_tpl_expand(body, user, password,
+                           (const portal_wlan_t *) wlan, form, 1024)) {
+        if (msg != NULL && msg_len > 0) { snprintf(msg, msg_len, "custom_body 模板过长"); }
+        goto out;
+    }
+
+    bool is_get = (method[0] == 'G' || method[0] == 'g');
+    if (is_get) {
+        snprintf(full, 1280, "%s%s%s", url, strchr(url, '?') ? "&" : "?", form);
+    } else {
+        snprintf(full, 1280, "%s", url);
+    }
+
+    ESP_LOGI(TAG, "custom 登录：%s %s（表单 %u 字节）",
+             is_get ? "GET" : "POST", full, (unsigned) strlen(form));
+
+    size_t rlen = 0;
+    int status = http_request(full, is_get ? HTTP_METHOD_GET : HTTP_METHOD_POST,
+                              is_get ? NULL : form, is_get ? 0 : strlen(form),
+                              false, resp, 4096, &rlen, NULL, 0);
+    if (status <= 0) {
+        if (msg != NULL && msg_len > 0) { snprintf(msg, msg_len, "custom 请求失败（%d）", status); }
+        goto out;
+    }
+
+    if (fail[0] != '\0' && strstr(resp, fail) != NULL) {
+        if (msg != NULL && msg_len > 0) {
+            snprintf(msg, msg_len, "custom 命中失败关键字：%.80s", resp);
+        }
+        ret = PORTAL_LOGIN_FAILED;
+        goto out;
+    }
+
+    if (ok[0] != '\0' && strstr(resp, ok) != NULL) {
+        if (msg != NULL && msg_len > 0) { snprintf(msg, msg_len, "custom 命中成功关键字"); }
+        ret = PORTAL_LOGIN_OK;
+        goto out;
+    }
+
+    /* 没配关键字或都没命中：用 204 探针确认真实放行，不猜 */
+    int chk = http_request("http://connectivitycheck.platform.hicloud.com/generate_204",
+                           HTTP_METHOD_GET, NULL, 0, false,
+                           NULL, 0, NULL, NULL, 0);
+    if (chk == 204) {
+        if (msg != NULL && msg_len > 0) { snprintf(msg, msg_len, "custom 登录后 204 已放行"); }
+        ret = PORTAL_LOGIN_OK;
+    } else {
+        if (msg != NULL && msg_len > 0) {
+            snprintf(msg, msg_len, "custom 未命中关键字且 204 未放行（HTTP %d）", chk);
+        }
+        ret = PORTAL_LOGIN_FAILED;
+    }
+
+out:
+    free(form);
+    free(full);
+    free(resp);
+    return ret;
+}
+
+static const portal_family_adapter_t s_custom_adapter = {
+    .family = PORTAL_FAMILY_CUSTOM,
+    .name   = "custom",
+    .login  = custom_adapter_login,
+};
+
 static void portal_adapters_register_once(void)
 {
     static bool done = false;
@@ -2229,6 +2401,7 @@ static void portal_adapters_register_once(void)
     }
     done = true;
     portal_family_register(&s_wlan_adapter);
+    portal_family_register(&s_custom_adapter);
 }
 
 static portal_login_t portal_family_login(const portal_profile_t *pf,

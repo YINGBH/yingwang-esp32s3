@@ -19,6 +19,7 @@
 #include "app_state.h"
 #include "config_store.h"
 #include "portal_profiles.h"
+#include "portal_client.h"
 #include "wifi_sta.h"
 #include "bsp_display.h"
 #include "usb_console.h"
@@ -170,6 +171,11 @@ static esp_err_t state_get(httpd_req_t *req)
     cJSON_AddStringToObject(c, "portal_ac", cfg.portal_ac_ip);
     cJSON_AddStringToObject(c, "portal_ssid", cfg.portal_ssid);
     cJSON_AddStringToObject(c, "portal_profile", cfg.portal_profile);
+    cJSON_AddStringToObject(c, "custom_url", cfg.portal_custom_url);
+    cJSON_AddStringToObject(c, "custom_method", cfg.portal_custom_method);
+    cJSON_AddStringToObject(c, "custom_body", cfg.portal_custom_body);
+    cJSON_AddStringToObject(c, "custom_ok", cfg.portal_custom_ok);
+    cJSON_AddStringToObject(c, "custom_fail", cfg.portal_custom_fail);
     cJSON_AddStringToObject(c, "static_ip", cfg.static_ip);
     cJSON_AddStringToObject(c, "wifi2", cfg.wifi_ssid2);
     cJSON_AddStringToObject(c, "wifi3", cfg.wifi_ssid3);
@@ -278,6 +284,7 @@ static esp_err_t set_post(httpd_req_t *req)
     bool net_changed = false;
     bool esl_changed = false;
     bool profile_changed = false;
+    bool custom_changed = false;
 
     cJSON *it = NULL;
     cJSON_ArrayForEach(it, j) {
@@ -314,6 +321,31 @@ static esp_err_t set_post(httpd_req_t *req)
             }
             snprintf(cfg.portal_profile, sizeof(cfg.portal_profile), "%s", v);
             profile_changed = true;
+        } else if (EQ("custom_url")) {
+            snprintf(cfg.portal_custom_url, sizeof(cfg.portal_custom_url), "%s", v);
+            custom_changed = true;
+        } else if (EQ("custom_method")) {
+            char m[8];
+            snprintf(m, sizeof(m), "%s", v);
+            for (char *q = m; *q != '\0'; q++) {
+                if (*q >= 'a' && *q <= 'z') { *q = (char) (*q - 32); }
+            }
+            if (strcmp(m, "POST") != 0 && strcmp(m, "GET") != 0) {
+                cJSON_Delete(j);
+                httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad method");
+                return ESP_FAIL;
+            }
+            snprintf(cfg.portal_custom_method, sizeof(cfg.portal_custom_method), "%s", m);
+            custom_changed = true;
+        } else if (EQ("custom_body")) {
+            snprintf(cfg.portal_custom_body, sizeof(cfg.portal_custom_body), "%s", v);
+            custom_changed = true;
+        } else if (EQ("custom_ok")) {
+            snprintf(cfg.portal_custom_ok, sizeof(cfg.portal_custom_ok), "%s", v);
+            custom_changed = true;
+        } else if (EQ("custom_fail")) {
+            snprintf(cfg.portal_custom_fail, sizeof(cfg.portal_custom_fail), "%s", v);
+            custom_changed = true;
         } else if (EQ("static_ip")) {
             snprintf(cfg.static_ip, sizeof(cfg.static_ip), "%s", v);
             net_changed = true;
@@ -446,6 +478,11 @@ static esp_err_t set_post(httpd_req_t *req)
     esp_err_t e = config_store_save(&cfg);
     if (profile_changed && e == ESP_OK) {
         portal_profile_select(cfg.portal_profile);
+    }
+    if (custom_changed && e == ESP_OK) {
+        portal_set_custom(cfg.portal_custom_url, cfg.portal_custom_method,
+                          cfg.portal_custom_body, cfg.portal_custom_ok,
+                          cfg.portal_custom_fail);
     }
     app_ui_wake();
     if (esl_changed) {

@@ -108,6 +108,12 @@ typedef bool (*portal_captcha_cb_t)(const portal_captcha_t *cap, void *user);
  */
 void portal_set_site(const char *base, const char *ac_ip, const char *ssid);
 
+/** custom profile 的门户参数（任意学校兜底通道）。
+ *  body 支持占位符 {user} {pwd} {userip} {acip} {ssid}。
+ *  ok/fail 为 strstr 关键字，空 = 用 generate_204 判定放行。 */
+void portal_set_custom(const char *url, const char *method,
+                       const char *body, const char *ok, const char *fail);
+
 /** 当前生效的门户地址（永远非空，没配置时返回编译期默认值） */
 const char *portal_base_url(void);
 

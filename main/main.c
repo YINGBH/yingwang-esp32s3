@@ -4842,6 +4842,12 @@ static void build_defaults(app_settings_t *d)
     strlcpy(d->portal_ac_ip, APP_PORTAL_AC_IP, sizeof(d->portal_ac_ip));
     strlcpy(d->portal_ssid, APP_PORTAL_SSID, sizeof(d->portal_ssid));
     strlcpy(d->portal_profile, "tyut_unicom", sizeof(d->portal_profile));
+    /* 自定义学校（custom profile）：默认 POST + 国内门户最常见的字段名，
+       用户只需改 custom_url（和必要的字段模板）即可接入任意学校 */
+    strlcpy(d->portal_custom_method, "POST", sizeof(d->portal_custom_method));
+    strlcpy(d->portal_custom_body,
+            "userName={user}&passwd={pwd}&wlanAcIp={acip}&wlanUserIp={userip}",
+            sizeof(d->portal_custom_body));
     d->rot = APP_ROT;
     d->brightness = APP_BRIGHTNESS;
     d->screen_off_min = APP_SCREEN_OFF_MIN;
@@ -5412,6 +5418,10 @@ void app_main(void)
         config_store_save(&cfg);
     }
     portal_set_site(cfg.portal_base, cfg.portal_ac_ip, cfg.portal_ssid);
+    /* 自定义学校参数（custom profile 用），改完下一次认证即生效 */
+    portal_set_custom(cfg.portal_custom_url, cfg.portal_custom_method,
+                      cfg.portal_custom_body, cfg.portal_custom_ok,
+                      cfg.portal_custom_fail);
     /* 主题：0..4 用内置，0xFF 用自定义（bg + accent） */
     if (cfg.theme_id == 0xFF) {
         bsp_theme_custom(cfg.theme_bg, cfg.theme_accent);

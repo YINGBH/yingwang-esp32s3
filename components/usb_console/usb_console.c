@@ -303,6 +303,11 @@ static void send_status(void)
     cJSON_AddStringToObject(c, "portal_ac", cfg.portal_ac_ip);
     cJSON_AddStringToObject(c, "portal_ssid", cfg.portal_ssid);
     cJSON_AddStringToObject(c, "portal_profile", cfg.portal_profile);
+    cJSON_AddStringToObject(c, "custom_url", cfg.portal_custom_url);
+    cJSON_AddStringToObject(c, "custom_method", cfg.portal_custom_method);
+    cJSON_AddStringToObject(c, "custom_body", cfg.portal_custom_body);
+    cJSON_AddStringToObject(c, "custom_ok", cfg.portal_custom_ok);
+    cJSON_AddStringToObject(c, "custom_fail", cfg.portal_custom_fail);
 
     char *out = cJSON_PrintUnformatted(root);
     if (out != NULL) {
@@ -378,6 +383,7 @@ static void do_set(char *kv)
     bool wifi_changed = false;
     bool theme_changed = false;
     bool profile_changed = false;
+    bool custom_changed = false;
     bool known = true;
 
     /* ---- 闹钟 / 按键音（main.c 里的扩展设置）----
@@ -497,6 +503,31 @@ static void do_set(char *kv)
         }
         strlcpy(cfg.portal_profile, val, sizeof(cfg.portal_profile));
         profile_changed = true;
+    } else if (strcmp(key, "custom_url") == 0) {
+        strlcpy(cfg.portal_custom_url, val, sizeof(cfg.portal_custom_url));
+        custom_changed = true;
+    } else if (strcmp(key, "custom_method") == 0) {
+        /* 只接受 POST / GET（大小写不敏感），其它值不猜 */
+        char m[8];
+        strlcpy(m, val, sizeof(m));
+        for (char *q = m; *q != '\0'; q++) {
+            if (*q >= 'a' && *q <= 'z') { *q = (char) (*q - 32); }
+        }
+        if (strcmp(m, "POST") != 0 && strcmp(m, "GET") != 0) {
+            reply_err("bad_method");
+            return;
+        }
+        strlcpy(cfg.portal_custom_method, m, sizeof(cfg.portal_custom_method));
+        custom_changed = true;
+    } else if (strcmp(key, "custom_body") == 0) {
+        strlcpy(cfg.portal_custom_body, val, sizeof(cfg.portal_custom_body));
+        custom_changed = true;
+    } else if (strcmp(key, "custom_ok") == 0) {
+        strlcpy(cfg.portal_custom_ok, val, sizeof(cfg.portal_custom_ok));
+        custom_changed = true;
+    } else if (strcmp(key, "custom_fail") == 0) {
+        strlcpy(cfg.portal_custom_fail, val, sizeof(cfg.portal_custom_fail));
+        custom_changed = true;
     } else if (strcmp(key, "lat") == 0) {
         strlcpy(cfg.lat, val, sizeof(cfg.lat));
     } else if (strcmp(key, "lon") == 0) {
@@ -726,6 +757,11 @@ static void do_set(char *kv)
         portal_profile_select(cfg.portal_profile);
     }
     portal_set_site(cfg.portal_base, cfg.portal_ac_ip, cfg.portal_ssid);
+    if (custom_changed) {
+        portal_set_custom(cfg.portal_custom_url, cfg.portal_custom_method,
+                          cfg.portal_custom_body, cfg.portal_custom_ok,
+                          cfg.portal_custom_fail);
+    }
 
     /* 配置已经落盘，叫醒 UI 立刻重读（夜间极简模式最多睡 5 秒） */
     app_ui_wake();

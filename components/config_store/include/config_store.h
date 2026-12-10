@@ -137,6 +137,15 @@ typedef struct {
 
     /* ── 多学校 profile（末位追加，旧 blob 读出来全 0 = 默认 tyut_unicom）──
        只存 ID，协议细节在 components/portal/portal_profiles.c 注册表里。 */
+    /* ---- 自定义学校（custom profile）：任意门户的兜底通道 ----
+       模板占位符：{user} {pwd} {userip} {acip} {ssid}
+       有这套参数，任何学校都能接入，不必等注册表里新增适配器。 */
+    char     portal_custom_url[192];     /* 完整登录 URL（含协议/主机/路径），空=未配置 */
+    char     portal_custom_method[8];    /* POST / GET，默认 POST */
+    char     portal_custom_body[512];    /* POST body 或 GET 查询串模板 */
+    char     portal_custom_ok[96];       /* 成功关键字（strstr），空=靠 generate_204 判定 */
+    char     portal_custom_fail[96];     /* 失败关键字（strstr），空=不判 */
+
     char     portal_profile[CFG_PROFILE_MAX];
 } app_settings_t;
 
