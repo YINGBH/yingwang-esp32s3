@@ -18,6 +18,7 @@
 #include "webui.h"
 #include "app_state.h"
 #include "config_store.h"
+#include "portal_profiles.h"
 #include "wifi_sta.h"
 #include "bsp_display.h"
 #include "usb_console.h"
@@ -168,6 +169,7 @@ static esp_err_t state_get(httpd_req_t *req)
     cJSON_AddStringToObject(c, "portal_base", cfg.portal_base);
     cJSON_AddStringToObject(c, "portal_ac", cfg.portal_ac_ip);
     cJSON_AddStringToObject(c, "portal_ssid", cfg.portal_ssid);
+    cJSON_AddStringToObject(c, "portal_profile", cfg.portal_profile);
     cJSON_AddStringToObject(c, "static_ip", cfg.static_ip);
     cJSON_AddStringToObject(c, "wifi2", cfg.wifi_ssid2);
     cJSON_AddStringToObject(c, "wifi3", cfg.wifi_ssid3);
@@ -275,6 +277,7 @@ static esp_err_t set_post(httpd_req_t *req)
     config_store_snapshot(&cfg);
     bool net_changed = false;
     bool esl_changed = false;
+    bool profile_changed = false;
 
     cJSON *it = NULL;
     cJSON_ArrayForEach(it, j) {
@@ -303,6 +306,14 @@ static esp_err_t set_post(httpd_req_t *req)
             snprintf(cfg.portal_ac_ip, sizeof(cfg.portal_ac_ip), "%s", v);
         } else if (EQ("portal_ssid") || EQ("campus_ssid")) {
             snprintf(cfg.portal_ssid, sizeof(cfg.portal_ssid), "%s", v);
+        } else if (EQ("portal_profile") || EQ("profile")) {
+            if (portal_profile_find(v) == NULL) {
+                cJSON_Delete(j);
+                httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad profile");
+                return ESP_FAIL;
+            }
+            snprintf(cfg.portal_profile, sizeof(cfg.portal_profile), "%s", v);
+            profile_changed = true;
         } else if (EQ("static_ip")) {
             snprintf(cfg.static_ip, sizeof(cfg.static_ip), "%s", v);
             net_changed = true;
@@ -433,6 +444,9 @@ static esp_err_t set_post(httpd_req_t *req)
     cJSON_Delete(j);
 
     esp_err_t e = config_store_save(&cfg);
+    if (profile_changed && e == ESP_OK) {
+        portal_profile_select(cfg.portal_profile);
+    }
     app_ui_wake();
     if (esl_changed) {
         esl_ble_set_ui(cfg.esl_layout, config_esl_opts(&cfg), config_esl_text(&cfg));

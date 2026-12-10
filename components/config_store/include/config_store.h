@@ -19,6 +19,7 @@
 #define CFG_USER_MAX 33
 #define CFG_TEXT_MAX 32
 #define CFG_URL_MAX  128
+#define CFG_PROFILE_MAX 32
 
 typedef struct {
     uint32_t magic;           /* 校验值放最前：以后加字段不会让旧配置失效 */
@@ -133,6 +134,10 @@ typedef struct {
     char     wifi_ssid3[32];
     char     wifi_pass3[64];
     uint8_t  wifi_alt_valid;
+
+    /* ── 多学校 profile（末位追加，旧 blob 读出来全 0 = 默认 tyut_unicom）──
+       只存 ID，协议细节在 components/portal/portal_profiles.c 注册表里。 */
+    char     portal_profile[CFG_PROFILE_MAX];
 } app_settings_t;
 
 /**

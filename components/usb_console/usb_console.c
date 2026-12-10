@@ -65,6 +65,7 @@ void esl_ble_draw_test_pattern(void);
 #include "screen_bg.h"
 #include "captcha_loader.h"
 #include "portal_client.h"
+#include "portal_profiles.h"
 #include "stats.h"
 #include "esp_app_desc.h"
 #include "esp_ota_ops.h"
@@ -301,6 +302,7 @@ static void send_status(void)
     cJSON_AddStringToObject(c, "portal_base", cfg.portal_base);
     cJSON_AddStringToObject(c, "portal_ac", cfg.portal_ac_ip);
     cJSON_AddStringToObject(c, "portal_ssid", cfg.portal_ssid);
+    cJSON_AddStringToObject(c, "portal_profile", cfg.portal_profile);
 
     char *out = cJSON_PrintUnformatted(root);
     if (out != NULL) {
@@ -375,6 +377,7 @@ static void do_set(char *kv)
 
     bool wifi_changed = false;
     bool theme_changed = false;
+    bool profile_changed = false;
     bool known = true;
 
     /* ---- 闹钟 / 按键音（main.c 里的扩展设置）----
@@ -486,6 +489,14 @@ static void do_set(char *kv)
         } else {
             utf8_strlcpy(cfg.portal_ssid, val, sizeof(cfg.portal_ssid));
         }
+    } else if (strcmp(key, "portal_profile") == 0 || strcmp(key, "profile") == 0) {
+        /* 多学校 profile：只接受注册表中的 ID，避免拼错后静默用旧协议 */
+        if (portal_profile_find(val) == NULL) {
+            reply_err("bad_profile");
+            return;
+        }
+        strlcpy(cfg.portal_profile, val, sizeof(cfg.portal_profile));
+        profile_changed = true;
     } else if (strcmp(key, "lat") == 0) {
         strlcpy(cfg.lat, val, sizeof(cfg.lat));
     } else if (strcmp(key, "lon") == 0) {
@@ -711,6 +722,9 @@ static void do_set(char *kv)
     }
 
     /* 站点参数随时同步给门户组件，改完下一次认证就用新地址 */
+    if (profile_changed) {
+        portal_profile_select(cfg.portal_profile);
+    }
     portal_set_site(cfg.portal_base, cfg.portal_ac_ip, cfg.portal_ssid);
 
     /* 配置已经落盘，叫醒 UI 立刻重读（夜间极简模式最多睡 5 秒） */
@@ -909,6 +923,23 @@ static void cli_task(void *arg)
             reply_ok();
         } else if (cmd_is(line, "GET")) {
             send_status();
+        } else if (cmd_is(line, "PROFILES")) {
+            const portal_profile_t *cur = portal_profile_current();
+            printf("@{\"ok\":true,\"current\":\"%s\",\"n\":%d,\"handlers\":%d}\n",
+                   cur != NULL ? cur->id : "?", (int) portal_profile_count(),
+                   (int) portal_family_adapter_count());
+            printf("  %-18s %-10s %-12s %-8s %s\n",
+                   "ID", "STATE", "FAMILY", "HANDLER", "NAME");
+            for (size_t i = 0; i < portal_profile_count(); i++) {
+                const portal_profile_t *p = portal_profile_at(i);
+                const portal_family_adapter_t *ad = portal_family_lookup(p->family);
+                printf("  %-18s %-10s %-12s %-8s %s\n", p->id,
+                       portal_profile_state_name(p->state),
+                       portal_profile_family_name(p->family),
+                       (ad != NULL && ad->login != NULL) ? "yes" : "no",
+                       p->name);
+            }
+            fflush(stdout);
         } else if (strncmp(line, "SET ", 4) == 0) {
             do_set(line + 4);
         } else if (strncmp(line, "KEY ", 4) == 0) {

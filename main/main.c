@@ -44,6 +44,7 @@
 
 #include "wifi_sta.h"
 #include "portal_client.h"
+#include "portal_profiles.h"
 
 #include "bsp_display.h"
 #include "bsp_power.h"
@@ -4840,6 +4841,7 @@ static void build_defaults(app_settings_t *d)
     strlcpy(d->portal_base, APP_PORTAL_BASE, sizeof(d->portal_base));
     strlcpy(d->portal_ac_ip, APP_PORTAL_AC_IP, sizeof(d->portal_ac_ip));
     strlcpy(d->portal_ssid, APP_PORTAL_SSID, sizeof(d->portal_ssid));
+    strlcpy(d->portal_profile, "tyut_unicom", sizeof(d->portal_profile));
     d->rot = APP_ROT;
     d->brightness = APP_BRIGHTNESS;
     d->screen_off_min = APP_SCREEN_OFF_MIN;
@@ -5400,6 +5402,15 @@ void app_main(void)
     config_store_snapshot(&cfg);
 
     /* 站点参数交给门户组件：门户地址 / AC IP / 校园网 SSID 都能在网页或串口里改 */
+    portal_profile_select(cfg.portal_profile);   /* 多学校 profile；默认 tyut_unicom */
+    if (portal_profile_find(cfg.portal_profile) == NULL) {
+        /* NVS 里残留了已删除/改名的 profile（例如升级后 ID 变了）：
+           回退默认并落盘，否则每次启动都拿着一块无效配置跑 */
+        ESP_LOGW(TAG, "profile \"%s\" 已不存在，回退 tyut_unicom", cfg.portal_profile);
+        strlcpy(cfg.portal_profile, "tyut_unicom", sizeof(cfg.portal_profile));
+        portal_profile_select(cfg.portal_profile);
+        config_store_save(&cfg);
+    }
     portal_set_site(cfg.portal_base, cfg.portal_ac_ip, cfg.portal_ssid);
     /* 主题：0..4 用内置，0xFF 用自定义（bg + accent） */
     if (cfg.theme_id == 0xFF) {

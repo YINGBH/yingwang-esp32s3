@@ -9,6 +9,7 @@
 
 #include "esp_attr.h"
 #include "portal_client.h"
+#include "portal_profiles.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -424,8 +425,11 @@ static int http_request(const char *url, esp_http_client_method_t method,
         esp_http_client_set_header(cli, "Content-Type",
                                    "application/x-www-form-urlencoded");
         char referer[PORTAL_BASE_MAX + 16];
-    snprintf(referer, sizeof(referer), "%s/index.wlan", portal_base_url());
-    esp_http_client_set_header(cli, "Referer", referer);
+        const portal_profile_t *pf_ref = portal_profile_current();
+        snprintf(referer, sizeof(referer), "%s%s", portal_base_url(),
+                 (pf_ref != NULL && pf_ref->index_path != NULL)
+                     ? pf_ref->index_path : "/index.wlan");
+        esp_http_client_set_header(cli, "Referer", referer);
         esp_http_client_set_post_field(cli, post_data, (int) post_len);
     }
 
@@ -2188,12 +2192,102 @@ static portal_login_t portal_login_inner(const char *user, const char *password,
     }
     return last;
 }
+/* ---------------------------------------------------------------------------
+ * 家族分派层（公用框架）
+ *
+ * 不再写死 switch：各家族在启动时把 portal_family_adapter_t 注册到
+ * portal_profiles.c 的注册表里，这里只按 family 查表调用。
+ *
+ * 新增一所学校：
+ *   1) portal_profiles.c 增加一条 profile；
+ *   2) 该 family 已注册 -> 直接用；
+ *   3) 新 family -> 实现 xxx_login() + 填 adapter + portal_family_register()，
+ *      未注册前一定落进"无适配器"分支，明确失败，绝不冒充可用。
+ * ------------------------------------------------------------------------- */
+static int wlan_adapter_login(const portal_profile_t *pf,
+                              const char *user, const char *password,
+                              const void *wlan,
+                              char *msg, size_t msg_len)
+{
+    (void) pf;
+    return (int) portal_login_inner(user, password,
+                                    (const portal_wlan_t *) wlan,
+                                    msg, msg_len);
+}
+
+static const portal_family_adapter_t s_wlan_adapter = {
+    .family = PORTAL_FAMILY_WLAN,
+    .name   = "wlan",
+    .login  = wlan_adapter_login,
+};
+
+static void portal_adapters_register_once(void)
+{
+    static bool done = false;
+    if (done) {
+        return;
+    }
+    done = true;
+    portal_family_register(&s_wlan_adapter);
+}
+
+static portal_login_t portal_family_login(const portal_profile_t *pf,
+                                          const char *user, const char *password,
+                                          const portal_wlan_t *w,
+                                          char *msg, size_t msg_len)
+{
+    if (pf == NULL) {
+        return PORTAL_LOGIN_NETERR;
+    }
+
+    portal_adapters_register_once();
+
+    /* 验证码规格自检：profile 声明的位数必须和固件里的模型一致，
+       否则模型输出根本对不上，宁可提前拒绝也不要刷无意义的失败。 */
+    if (pf->captcha_required && pf->captcha_digits != 0 &&
+        pf->captcha_digits != CAPTCHA_CHARS) {
+        if (msg != NULL && msg_len > 0) {
+            snprintf(msg, msg_len, "验证码规格不匹配：profile %d 位 / 固件 %d 位（%s）",
+                     (int) pf->captcha_digits, (int) CAPTCHA_CHARS, pf->id);
+        }
+        ESP_LOGE(TAG, "验证码位数不匹配，拒绝登录（profile %s）", pf->id);
+        return PORTAL_LOGIN_NETERR;
+    }
+
+    const portal_family_adapter_t *ad = portal_family_lookup(pf->family);
+    if (ad == NULL || ad->login == NULL) {
+        if (msg != NULL && msg_len > 0) {
+            snprintf(msg, msg_len, "家族 %s 登录适配器未实现（profile %s）",
+                     portal_profile_family_name(pf->family), pf->id);
+        }
+        ESP_LOGE(TAG, "家族 %s 无适配器，拒绝登录（profile %s）",
+                 portal_profile_family_name(pf->family), pf->id);
+        return PORTAL_LOGIN_NETERR;
+    }
+
+    return (portal_login_t) ad->login(pf, user, password, (const void *) w,
+                                      msg, msg_len);
+}
+
 portal_login_t portal_login(const char *user, const char *password,
                             const portal_wlan_t *w,
                             char *msg, size_t msg_len)
 {
+    const portal_profile_t *pf = portal_profile_current();
+    if (!portal_profile_ready(pf)) {
+        /* 未实现的 profile 绝不能落到 TYUT 的字段上乱提交 */
+        if (msg != NULL && msg_len > 0) {
+            snprintf(msg, msg_len, "profile %s 适配器未实现（%s）",
+                     pf != NULL ? pf->id : "?",
+                     pf != NULL && pf->note != NULL ? pf->note : "无说明");
+        }
+        ESP_LOGE(TAG, "profile %s 适配器未实现，拒绝登录",
+                 pf != NULL ? pf->id : "?");
+        return PORTAL_LOGIN_NETERR;
+    }
+
     s_login_busy = true;
-    portal_login_t r = portal_login_inner(user, password, w, msg, msg_len);
+    portal_login_t r = portal_family_login(pf, user, password, w, msg, msg_len);
     s_login_busy = false;
     return r;
 }
