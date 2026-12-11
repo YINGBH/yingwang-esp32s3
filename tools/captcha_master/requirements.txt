@@ -1,0 +1,5 @@
+ddddocr>=1.4.11
+opencv-python-headless>=4.8
+numpy>=1.24
+Pillow>=10.0
+# ddddocr 会自动带上 onnxruntime；若单独装可加：onnxruntime>=1.16
