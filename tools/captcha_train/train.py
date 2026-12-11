@@ -195,8 +195,8 @@ class Net:
             "b2": np.zeros(C2, np.float32),
             "w3": (rng.standard_normal((FLAT, FC)) * np.sqrt(2 / FLAT)).astype(np.float32),
             "b3": np.zeros(FC, np.float32),
-            "w4": (rng.standard_normal((4, FC, NCLS)) * np.sqrt(2 / FC)).astype(np.float32),
-            "b4": np.zeros((4, NCLS), np.float32),
+            "w4": (rng.standard_normal((NDIGIT, FC, NCLS)) * np.sqrt(2 / FC)).astype(np.float32),
+            "b4": np.zeros((NDIGIT, NCLS), np.float32),
         }
 
     def forward(self, x):
@@ -214,7 +214,7 @@ class Net:
         a3 = np.maximum(o3, 0)
 
         # (N,4,9)
-        logits = np.einsum("nf,ofc->noc", a3, self.p["w4"]) + self.p["b4"].reshape(1, 4, NCLS)
+        logits = np.einsum("nf,ofc->noc", a3, self.p["w4"]) + self.p["b4"].reshape(1, NDIGIT, NCLS)
         return logits, (c, x, a1, p1, a2, p2, flat, o3, a3)
 
     def loss_and_grad(self, x, y):
@@ -366,9 +366,11 @@ def export_c(net, path):
 # 主流程
 # ==========================================================================
 def main() -> int:
-    global CHARSET, NCLS, H, W, FLAT, DATA, LABELS, SAMPLES, OUT
+    global CHARSET, NCLS, H, W, FLAT, DATA, LABELS, SAMPLES, OUT, NDIGIT
     ap = argparse.ArgumentParser()
     ap.add_argument("--epochs", type=int, default=40)
+    ap.add_argument("--digits", type=int, default=NDIGIT,
+                    help="验证码位数（默认 4；3/5/6 都支持），要和 --chars 及真实验证码一致")
     ap.add_argument("--batch", type=int, default=64)
     ap.add_argument("--patience", type=int, default=15,
                     help="连续多少轮验证整码不提升就早停（0=不停），默认 15")
@@ -391,6 +393,9 @@ def main() -> int:
     # 应用命令行给的形状 / 字符集（Net 和导出都读这些全局量）
     CHARSET = args.chars
     NCLS = len(CHARSET)
+    NDIGIT = args.digits
+    if NDIGIT < 1 or NDIGIT > 8:
+        raise SystemExit("--digits 只支持 1..8")
     try:
         ws, hs = args.size.lower().split("x")
         W, H = int(ws), int(hs)
@@ -477,6 +482,7 @@ def main() -> int:
     np.savez(os.path.join(OUT, "weights.npz"), **net.p)
     with open(os.path.join(OUT, "meta.json"), "w", encoding="utf-8") as f:
         json.dump({"charset": CHARSET, "shape": [H, W], "ncls": NCLS,
+                   "digits": NDIGIT,
                    "val_string_acc": float((pred == Yva).all(axis=1).mean()),
                    "val_digit_acc": float((pred == Yva).mean())}, f, ensure_ascii=False, indent=2)
     print(f"权重已保存: {OUT}")
