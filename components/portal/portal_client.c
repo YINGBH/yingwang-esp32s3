@@ -2113,8 +2113,16 @@ static portal_login_t portal_login_inner(const char *user, const char *password,
         /* 置信度不够就换一张：取图是免费的，只有提交才消耗那一次机会。
            这样把"模型认错"的概率从 2.7% 压到接近 0。 */
         bool got = false;
+        /* 换图时保留"最低位置信度最高"的那一张，而不是用最后一张兜底：
+           取图免费、提交才消耗一次机会，所以多抓几张挑最自信的提交是纯赚。
+           旧逻辑在全部偏低时用最后一张，等于拿最差的一张去赌，白丢提交机会。 */
+        float best_cmin = -1.0f;
+        char best_id[64] = {0};
+        char best_code[CAPTCHA_CHARS + 1] = {0};
         for (int reroll = 0; reroll < CAPTCHA_REROLL_MAX; reroll++) {
-            if (!fetch_captcha(code_id, sizeof(code_id), code, sizeof(code))) {
+            char tmp_id[64] = {0};
+            char tmp_code[CAPTCHA_CHARS + 1] = {0};
+            if (!fetch_captcha(tmp_id, sizeof(tmp_id), tmp_code, sizeof(tmp_code))) {
                 vTaskDelay(pdMS_TO_TICKS(800));
                 continue;
             }
@@ -2125,19 +2133,24 @@ static portal_login_t portal_login_inner(const char *user, const char *password,
                     cmin = s_last_conf[i];
                 }
             }
+            if (cmin > best_cmin) {
+                best_cmin = cmin;
+                strlcpy(best_id, tmp_id, sizeof(best_id));
+                strlcpy(best_code, tmp_code, sizeof(best_code));
+            }
             if (cmin >= CAPTCHA_CONF_MIN) {
                 break;                    /* 够自信，提交 */
             }
-            ESP_LOGW(TAG, "置信度 %.2f 偏低（第 %d 次换图），丢弃 %s 重取",
-                     cmin, reroll + 1, code);
-            if (reroll + 1 >= CAPTCHA_REROLL_MAX) {
-                ESP_LOGW(TAG, "换了 %d 次仍不自信，就用这次的结果兜底",
-                         CAPTCHA_REROLL_MAX);
-            }
+            ESP_LOGW(TAG, "置信度 %.2f 偏低（第 %d 次换图），暂存 %s",
+                     cmin, reroll + 1, tmp_code);
         }
         if (!got) {
             continue;
         }
+        /* 提交挑出来的最优那张（前面已保证至少抓成功一张） */
+        strlcpy(code_id, best_id, sizeof(code_id));
+        strlcpy(code, best_code, sizeof(code));
+        ESP_LOGI(TAG, "选图：最低位置信度 %.2f，提交 %s", best_cmin, code);
 
         if (want_force) {
             ESP_LOGW(TAG, "再次提交（forceLogin=1，新验证码 %s）", code);

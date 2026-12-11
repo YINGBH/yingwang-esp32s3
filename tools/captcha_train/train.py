@@ -370,6 +370,8 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--epochs", type=int, default=40)
     ap.add_argument("--batch", type=int, default=64)
+    ap.add_argument("--patience", type=int, default=15,
+                    help="连续多少轮验证整码不提升就早停（0=不停），默认 15")
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--chars", default=CHARSET, help="字符集，如 0123456789")
@@ -416,11 +418,26 @@ def main() -> int:
     Xva, Yva = X[-n_val:], Y[-n_val:]
     print(f"训练 {len(Xtr)} / 验证 {len(Xva)}\n")
 
+    # 类别均衡检查：某个字符样本太少，模型会对它系统性认错，
+    # 而验证集整码准确率会被这一位拖死。先暴露出来，别训练半天才发现。
+    from collections import Counter
+    cnt = Counter(int(c) for row in Ytr for c in row)
+    counts = [cnt.get(i, 0) for i in range(NCLS)]
+    avg = sum(counts) / max(1, len(counts))
+    print("字符分布：" + " ".join(f"{CHARSET[i]}={counts[i]}" for i in range(NCLS)))
+    if avg > 0 and min(counts) < avg * 0.3:
+        few = "".join(CHARSET[i] for i in range(NCLS) if counts[i] < avg * 0.3)
+        print(f"  ⚠ 字符 {few} 样本偏少（最少 {min(counts)}，平均 {avg:.0f}），"
+              f"建议补采这些字符再训，否则整码准确率上不去\n")
+
     net = Net(np.random.default_rng(1))
     opt = Adam(net.p, lr=args.lr)
     aug_rng = np.random.default_rng(7)
 
     best = 0.0
+    best_ep = 0
+    best_p = {k: v.copy() for k, v in net.p.items()}   # 保存"验证最好"的那轮，不是最后一轮
+    no_improve = 0
     t0 = time.time()
     for ep in range(1, args.epochs + 1):
         idx = aug_rng.permutation(len(Xtr))
@@ -438,10 +455,20 @@ def main() -> int:
         string_acc = (pred == Yva).all(axis=1).mean()
         if string_acc > best:
             best = string_acc
+            best_ep = ep
+            best_p = {k: v.copy() for k, v in net.p.items()}
+            no_improve = 0
+        else:
+            no_improve += 1
         if ep % 5 == 0 or ep == 1:
             print(f"  epoch {ep:>3}  loss {tot/len(Xtr):.4f}  "
                   f"单字 {digit_acc*100:5.1f}%  整码 {string_acc*100:5.1f}%")
+        if args.patience > 0 and no_improve >= args.patience:
+            print(f"  早停：连续 {no_improve} 轮没提升（最好 {best*100:.2f}% @ ep{best_ep}）")
+            break
 
+    # 用验证集表现最好的那轮权重，而不是最后一轮（最后一轮可能已在过拟合）
+    net.p = best_p
     pred = net.predict(Xva)
     print(f"\n最终：单字 {(pred==Yva).mean()*100:.2f}%   整码 {(pred==Yva).all(axis=1).mean()*100:.2f}%"
           f"   （最好 {best*100:.2f}%）  用时 {time.time()-t0:.0f}s")
