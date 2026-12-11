@@ -207,6 +207,11 @@ copies or substantial portions of the Software.
 | 思源黑体 | OFL-1.1 | ✅ |
 | Noto Sans Mono | OFL-1.1 | ✅ |
 | qrcodegen | MIT | ✅ |
+| ddddocr（Python 工具链） | MIT | ✅ |
+| onnxruntime（Python 工具链） | MIT | ✅ |
+| OpenCV（Python 工具链） | Apache-2.0 | ✅ |
+| Pillow（Python 工具链） | HPND | ✅ |
+| numpy（Python 工具链） | BSD-3-Clause | ✅ |
 
 **全部组件都与 MIT 兼容，可以直接分发。**
 
@@ -249,7 +254,25 @@ Samsung / Tile 的官方图标是整词 logo，压到 20px 不可辨认，因此
 `components/captcha/` 中的神经网络模型由 `tools/captcha_train/` 训练得到。
 
 - **样本来源**：`harvest.py` 只从**使用者本人所在网络**的门户验证码接口抓取图片，用于训练「识别本门户的验证码」。
-- **不入库**：`data/captcha/`（验证码图片样本）被 `.gitignore` 排除，仓库中**没有任何原始验证码图片**。
+- **不入库（真实样本）**：`harvest.py` 采到的真实 `data/captcha/` 被 `.gitignore` 排除；仓库中**没有真实门户的验证码图片**。
+- **入库的合成数据集**：`tools/captcha_train/dataset/tyut_4d_09_62x25_12000.zip` 是用 `gen_dataset.py` 生成的**合成**验证码（非任何真实门户图片），仅用于跑通训练链路与复现，不含个人信息。
 - **入库内容**：只有训练产物（`model_q.bin`、`captcha_model.h`、`captcha_model_q.h`）与训练脚本。它们是「某个门户验证码分布」的参数化结果，不包含可还原的原始图片。
 - **可复现**：要识别其它学校 / 运营商的门户，请自行用 `harvest.py` 采集、`train.py` 训练、`quantize_model.py` 量化；现成模型不保证跨门户通用。
 - **用途限制**：模型仅用于完成**你自己账号**的登录流程，不用于批量注册、撞库或其它自动化攻击行为。
+
+---
+
+## 验证码工具链（Python，可选）
+
+`tools/captcha_master`（电脑端母程序）与 `tools/captcha_train`（训练）依赖以下 Python 包，
+均为宽松许可，仅用于本地运行，不编入固件：
+
+| 包 | 许可证 | 用途 |
+|---|---|---|
+| [ddddocr](https://github.com/sml2h3/ddddocr) | MIT | 通用字符验证码识别（母程序 text 引擎） |
+| [onnxruntime](https://github.com/microsoft/onnxruntime) | MIT | ddddocr 的推理后端 |
+| [opencv-python-headless](https://github.com/opencv/opencv-python) | Apache-2.0 | 滑块模板匹配 |
+| [Pillow](https://python-pillow.org) | HPND | 图像读写 |
+| [numpy](https://numpy.org) | BSD-3-Clause | 数值计算 / 训练 |
+
+`mbedtls`（RSA 加密用）随 ESP-IDF 分发，许可证为 Apache-2.0，已由第 1 节的 ESP-IDF 条目覆盖。

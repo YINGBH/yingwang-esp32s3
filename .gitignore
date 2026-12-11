@@ -30,10 +30,5 @@ web/port.txt
 
 # 打包产物
 *.zip
-
-# 一次性补丁脚本（含本机绝对路径，别提交）
-patch_*.py
-
-# 打包/本地固件产物
-release/
-firmware/
+# 例外：可复现的合成训练集允许入库
+!tools/captcha_train/dataset/*.zip

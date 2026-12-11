@@ -907,7 +907,7 @@ static portal_probe_t probe_portal_by_ip(portal_wlan_t *out)
     {
         static const char *ipurls[] = {
             "http://223.5.5.5/", "http://114.114.114.114/",
-            "http://1.1.1.1/", "http://60.223.0.221/",
+            "http://1.1.1.1/", "http://connectivitycheck.gstatic.com/generate_204",
         };
         char loc[LOCATION_CAP];
         size_t blen = 0;
@@ -2019,7 +2019,7 @@ portal_login_t portal_force_login(const char *user, const char *password,
 }
 
 
-/* 判断是否私有/保留地址。校园网常直接给公网段地址（60.223.x），
+/* 判断是否私有/保留地址。校园网常直接给公网段地址，
    而家里路由器后面拿到的是 192.168.x —— 两者对"该提交哪个 IP"的结论完全不同。 */
 static bool ip_is_private(const char *ip)
 {
@@ -2072,7 +2072,7 @@ static portal_login_t portal_login_inner(const char *user, const char *password,
                  w_fixed.wlan_user_ip);
     }
     /* 【跨网段 IP 一致性核对】门户页里的 wlanuserip 可能是"上一次会话"的地址。
-       实测：设备在理工大 DHCP 拿到 60.223.30.135，门户页却给 60.223.81.136，
+        实测：设备在校园网 DHCP 拿到 10.x.x.x，门户页却给 10.x.x.y，
        若直接用旧 IP 提交，严格的 AC 会判 Errorcode 20。
        规则：
        - 本机地址属公网段（校园网直连分配）且与门户值不同 → 本机更可信，改用本机；
