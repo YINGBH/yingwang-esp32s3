@@ -33,6 +33,25 @@ pre#logbox{max-height:260px;overflow:auto;background:#0b0f14;color:#c8d3e0;font:
 <div class=row><label>纬度</label><input id=lat style="width:110px"><label style="width:auto;margin-left:8px">经度</label><input id=lon style="width:110px"></div>
 <button onclick=save()>保存网络</button></fieldset>
 
+<fieldset><legend>门户 / 多学校（profile）</legend>
+<div class=row><label>profile</label>
+<select id=portal_profile style="min-width:210px">
+<option value=tyut_unicom>tyut_unicom（太原理工·联通）</option>
+<option value=custom>custom（自定义·任意学校）</option>
+<option value=cmcc_ccut>cmcc_ccut（长春工大·移动）</option>
+<option value=scut_eportal>scut_eportal（华南理工·ePortal）</option>
+<option value=cup_srun>cup_srun（石油大学·深澜）</option>
+<option value=ruijie_generic>ruijie_generic（锐捷通用）</option>
+</select></div>
+<div class=row><label>custom URL</label><input id=custom_url style="width:70%" placeholder="http://10.0.0.1:8080/portal/login"></div>
+<div class=row><label>方法</label><select id=custom_method><option>POST</option><option>GET</option></select>
+<label style="width:auto;margin-left:10px">成功关键字</label><input id=custom_ok style="width:120px">
+<label style="width:auto;margin-left:10px">失败关键字</label><input id=custom_fail style="width:120px"></div>
+<div class=row><label>custom body</label><textarea id=custom_body rows=2 style="width:96%;font:12px monospace" placeholder="userName={user}&amp;passwd={pwd}&amp;wlanAcIp={acip}&amp;wlanUserIp={userip}"></textarea></div>
+<button onclick=save()>保存门户</button>
+<div style="font-size:12px;opacity:.8;margin-top:4px">占位符：{user} {pwd} {userip} {acip} {ssid}。custom 只做明文表单，加密 / 验证码学校需专用适配器。</div>
+</fieldset>
+
 <fieldset><legend>界面 / 亮度 / 省电</legend>
 <div class=row><label>亮度</label><input id=brightness type=range min=0 max=100 style="width:68%"><span id=bv></span></div>
 <div class=row><label>旋转</label><select id=rot><option value=0>0°</option><option value=90>90°</option><option value=180>180°</option><option value=270>270°</option></select>
@@ -94,7 +113,7 @@ pre#logbox{max-height:260px;overflow:auto;background:#0b0f14;color:#c8d3e0;font:
 const $=id=>document.getElementById(id);
 const pad=n=>String(n).padStart(2,'0');
 let cfg={};
-const FILL=['ssid','user','city','static_ip','wifi2','wifi3','lat','lon','brightness','rot','screen_off','charge_off','off_bright','theme','theme_bg','theme_accent','theme_auto','theme_day','theme_night','deco_border','deco_icon','deco_tag','bg_rotate','night_lite','daily_hito','esl_layout','esl_text'];
+const FILL=['ssid','user','city','static_ip','wifi2','wifi3','lat','lon','brightness','rot','screen_off','charge_off','off_bright','theme','theme_bg','theme_accent','theme_auto','theme_day','theme_night','deco_border','deco_icon','deco_tag','bg_rotate','night_lite','daily_hito','esl_layout','esl_text','portal_profile','custom_url','custom_method','custom_body','custom_ok','custom_fail'];
 const PW=['wifi_pass','portal_pass'];           // 密码：留空则不改
 /* 课表已移除 */
 

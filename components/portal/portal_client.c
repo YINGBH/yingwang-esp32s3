@@ -2255,6 +2255,31 @@ void portal_set_custom(const char *url, const char *method,
              s_custom_url[0] != '\0' ? "已配置" : "未配置");
 }
 
+/* form-urlencode：只保留 unreserved（ALPHA / DIGIT / - _ . ~），其余 %XX。
+   不编码的话，账号密码里的 & = + 空格 或中文会把表单结构撑坏。 */
+static void url_encode_into(const char *s, char *out, size_t cap)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    size_t o = 0;
+    if (s == NULL) { if (cap > 0) out[0] = '\0'; return; }
+    for (const unsigned char *p = (const unsigned char *) s; *p != '\0'; p++) {
+        unsigned char c = *p;
+        bool keep = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                    (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+                    c == '.' || c == '~';
+        if (keep) {
+            if (o + 1 >= cap) { break; }
+            out[o++] = (char) c;
+        } else {
+            if (o + 3 >= cap) { break; }
+            out[o++] = '%';
+            out[o++] = hex[c >> 4];
+            out[o++] = hex[c & 0x0F];
+        }
+    }
+    out[o] = '\0';
+}
+
 /* 把 {user} {pwd} {userip} {acip} {ssid} 展开；空间不足返回 false */
 static bool custom_tpl_expand(const char *tpl, const char *user,
                               const char *pwd, const portal_wlan_t *w,
@@ -2315,8 +2340,8 @@ static int custom_adapter_login(const portal_profile_t *pf, const char *user,
         return PORTAL_LOGIN_NETERR;
     }
 
-    char *form = malloc(1024);
-    char *full = malloc(1280);
+    char *form = malloc(2048);
+    char *full = malloc(2304);
     char *resp = malloc(4096);
     if (form == NULL || full == NULL || resp == NULL) {
         free(form); free(full); free(resp);
@@ -2327,17 +2352,21 @@ static int custom_adapter_login(const portal_profile_t *pf, const char *user,
     int ret = PORTAL_LOGIN_NETERR;
     resp[0] = '\0';
 
-    if (!custom_tpl_expand(body, user, password,
-                           (const portal_wlan_t *) wlan, form, 1024)) {
+    char enc_user[256], enc_pwd[256];
+    url_encode_into(user, enc_user, sizeof(enc_user));
+    url_encode_into(password, enc_pwd, sizeof(enc_pwd));
+
+    if (!custom_tpl_expand(body, enc_user, enc_pwd,
+                           (const portal_wlan_t *) wlan, form, 2048)) {
         if (msg != NULL && msg_len > 0) { snprintf(msg, msg_len, "custom_body 模板过长"); }
         goto out;
     }
 
     bool is_get = (method[0] == 'G' || method[0] == 'g');
     if (is_get) {
-        snprintf(full, 1280, "%s%s%s", url, strchr(url, '?') ? "&" : "?", form);
+        snprintf(full, 2304, "%s%s%s", url, strchr(url, '?') ? "&" : "?", form);
     } else {
-        snprintf(full, 1280, "%s", url);
+        snprintf(full, 2304, "%s", url);
     }
 
     ESP_LOGI(TAG, "custom 登录：%s %s（表单 %u 字节）",
