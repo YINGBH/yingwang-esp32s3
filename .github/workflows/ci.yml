@@ -18,7 +18,7 @@ jobs:
           esp_idf_version: v5.5.6
           target: esp32s3
           path: "."
-          command: build
+          command: idf.py build
 
   python-tools:
     name: Python 工具语法检查
