@@ -18,6 +18,7 @@
  *   4B646063：00 00 → 02 00 00 → 03+c+偏移+数据 → 01 01
  */
 #include "esl_ble.h"
+#include "scale_scan.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -2015,6 +2016,8 @@ static int gap_event(struct ble_gap_event *ev, void *arg)
         if (d->length_data == 0) {
             return 0;
         }
+        /* 体脂秤广播（芯海 OKOK C0）：任何扫描模式下都顺手解析，不影响原有流程 */
+        scale_scan_feed_ad(d->data, d->length_data);
         if (s_trk_mode) {
             /* 标签扫描：只分类记账，不连设备 */
             tracker_scan_feed(d->addr.val, d->rssi, d->data, d->length_data);

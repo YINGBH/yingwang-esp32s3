@@ -1,6 +1,7 @@
 #include "usb_console.h"
 #include "netstats.h"
 #include "tracker_scan.h"
+#include "scale_scan.h"
 void ui_replay_boot_anim(int speed);
 bool app_web_toggle(void);   /* 启停板载网页，等价长按 BOOT */
 void ui_boot_hint(const char *text);
@@ -936,6 +937,21 @@ static void cli_task(void *arg)
                    "\"url\":\"http://%s/?token=%s\"}\n",
                    on ? "true" : "false", wifi_sta_ip(), tk,
                    wifi_sta_ip(), tk);
+            fflush(stdout);
+        } else if (cmd_is(line, "SCALE")) {
+            /* 体脂秤最近一次读数（芯海 OKOK C0 广播）。体脂率广播里没有，只有体重+阻抗 */
+            scale_reading_t s;
+            if (scale_scan_get(&s)) {
+                int w100 = scale_weight_x100(&s);
+                int o10  = scale_imp_x10(&s);
+                printf("@{\"ok\":true,\"valid\":true,\"stable\":%s,\"kg\":%d.%02d,"
+                       "\"ohm\":%d.%d,\"unit\":%d,\"res\":%d,\"age_ms\":%lld}\n",
+                       s.stable ? "true" : "false", w100 / 100, w100 % 100,
+                       o10 / 10, o10 % 10, s.unit, s.res, (long long) s.age_ms);
+            } else {
+                printf("@{\"ok\":true,\"valid\":false,"
+                       "\"hint\":\"还没有采到体脂秤广播：站上秤，并确保在扫描页/扫描期间重试\"}\n");
+            }
             fflush(stdout);
         } else if (cmd_is(line, "BOOTLOG")) {
             uint32_t boots = 0, abn = 0;
