@@ -66,6 +66,7 @@
 #include "stats.h"
 #include "netstats.h"
 #include "tracker_scan.h"
+#include "scale_scan.h"
 #include "vendor_icons.h"
 #include "type_icons.h"
 #include "beep.h"
@@ -92,6 +93,7 @@ typedef enum {
     SC_WEATHER,          /* 天气页：当前天气 + 3 天预报 */
     SC_QR,               /* 二维码页：WiFi / 仓库，短按 BOOT 切换 */
     SC_WEB,              /* 网页页：长按 BOOT 启停板载网页，启动后暂停其它后台 */
+    SC_WEIGHT,           /* 体重页：体脂秤 BLE 广播读数（体重/阻抗） */
     /* DDL / 课表已弃用：保留枚举只为旧数据兼容，不进翻页循环、不可跳转 */
     SC_DDL,
     SC_TT,
@@ -2007,6 +2009,40 @@ static uint32_t fw_size_kb(void)
     return cached;
 }
 
+static void render_weight(void)
+{
+    bsp_display_fill_rect(0, 24, 240, 216, TH_BG);
+    int y = 28;
+    char buf[48];
+
+    scale_reading_t s;
+    if (!scale_scan_get(&s)) {
+        y = draw_row(y, "体重", "无数据", TH_DIM);
+        y = draw_row(y, "提示", "站上秤并在扫描页", TH_DIM);
+        y = draw_row(y, "说明", "体脂秤只在称重时广播", TH_DIM);
+        return;
+    }
+
+    int w100 = scale_weight_x100(&s);   /* 按分辨率换算，单位由秤决定（unit） */
+    int o10  = scale_imp_x10(&s);       /* 0.1Ω */
+    const char *uname = (s.unit == 0) ? "kg" :
+                        (s.unit == 1) ? "斤" :
+                        (s.unit == 2) ? "lb" : "st";
+
+    snprintf(buf, sizeof(buf), "%d.%02d %s", w100 / 100, w100 % 100, uname);
+    y = draw_row(y, "体重", buf, s.stable ? TH_OK : TH_WARN);
+
+    snprintf(buf, sizeof(buf), "%d.%d ohm", o10 / 10, o10 % 10);
+    y = draw_row(y, "阻抗", buf, TH_INFO);
+
+    y = draw_row(y, "状态", s.stable ? "稳定" : "测量中", s.stable ? TH_OK : TH_WARN);
+
+    snprintf(buf, sizeof(buf), "%lld 秒前", (long long) (s.age_ms / 1000));
+    y = draw_row(y, "更新", buf, TH_DIM);
+
+    y = draw_row(y, "体脂率", "按App身高年龄算", TH_DIM);
+}
+
 static void render_sys(void)
 {
     char buf[64];
@@ -3592,6 +3628,10 @@ static void ui_task(void *arg)
             break;
         case SC_WEB:
             render_web();
+            break;
+        case SC_WEIGHT:
+            draw_header("体重", s_state);
+            render_weight();
             break;
         
         case SC_MODEL:
