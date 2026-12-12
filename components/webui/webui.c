@@ -7,6 +7,7 @@
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_system.h"
+#include "esp_random.h"
 #include "esp_timer.h"
 #include "esp_app_desc.h"
 #include "esp_heap_caps.h"
@@ -96,6 +97,70 @@ static const char PAGE[] __attribute__((unused)) =
 "setInterval(st,3000);st();"
 "</script>";
 
+/* ---------------------------------------------------------------------------
+ * 网页鉴权
+ *
+ * 之前 9 个路由全部裸奔：同网段任何人都能改配置、重启、刷固件、读日志。
+ * 现在所有 /api/ 接口都要求携带 token（X-Auth-Token 头 或 ?token= 查询参数）。
+ * token 每次上电随机生成，串口 `WEB` 命令会打印带 token 的完整访问地址；
+ * 页面（/、/auth）本身是静态 HTML，可无 token 打开，但里面拉数据会被 401 拒绝。
+ * --------------------------------------------------------------------------- */
+static char s_web_token[33];
+
+static void web_token_ensure(void)
+{
+    if (s_web_token[0] != '\0') {
+        return;
+    }
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < 16; i++) {
+        uint8_t b = (uint8_t) (esp_random() & 0xFF);
+        s_web_token[i * 2]     = hex[b >> 4];
+        s_web_token[i * 2 + 1] = hex[b & 0x0F];
+    }
+    s_web_token[32] = '\0';
+    ESP_LOGI("webui", "网页鉴权 token：%s", s_web_token);
+}
+
+const char *webui_token(void)
+{
+    web_token_ensure();
+    return s_web_token;
+}
+
+static bool web_auth_ok(httpd_req_t *req)
+{
+    web_token_ensure();
+    char buf[64];
+    if (httpd_req_get_hdr_value_str(req, "X-Auth-Token", buf, sizeof(buf)) == ESP_OK
+        && strcmp(buf, s_web_token) == 0) {
+        return true;
+    }
+    size_t qlen = httpd_req_get_url_query_len(req);
+    if (qlen > 0 && qlen < 128) {
+        char q[128];
+        if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
+            char v[64];
+            if (httpd_query_key_value(q, "token", v, sizeof(v)) == ESP_OK
+                && strcmp(v, s_web_token) == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool require_auth(httpd_req_t *req)
+{
+    if (web_auth_ok(req)) {
+        return true;
+    }
+    httpd_resp_set_status(req, "401 Unauthorized");
+    httpd_resp_set_type(req, "text/plain; charset=utf-8");
+    httpd_resp_send(req, "需要 token：串口输入 WEB 查看带 token 的访问地址", HTTPD_RESP_USE_STRLEN);
+    return false;
+}
+
 static esp_err_t root_get(httpd_req_t *req)
 {
     httpd_resp_set_type(req, "text/html");
@@ -107,6 +172,7 @@ static esp_err_t root_get(httpd_req_t *req)
 
 static esp_err_t state_get(httpd_req_t *req)
 {
+    if (!require_auth(req)) return ESP_FAIL;
     app_settings_t cfg;
     config_store_snapshot(&cfg);
     bool conn = wifi_sta_connected();
@@ -255,6 +321,7 @@ static int recv_body_full(httpd_req_t *req, char *buf, size_t cap)
 /* /api/set：JSON {"ssid":"..","wifi_pass":"..","ddl1":"期末 01-15","tt1":"..."} */
 static esp_err_t set_post(httpd_req_t *req)
 {
+    if (!require_auth(req)) return ESP_FAIL;
     /* 7 天课表一次提交会超过 1KB，留够余量（httpd 的 body 缓冲是 static，不占栈）。
        放 PSRAM：这几个缓冲只在 httpd 任务里读写，不涉及 DMA，
        留在内部 RAM 白占 11K —— 内部最大连续块才是推送/TLS 的瓶颈。 */
@@ -501,6 +568,7 @@ static esp_err_t set_post(httpd_req_t *req)
 /* /api/shot：240x240 RGB565 原始帧（小端） */
 static esp_err_t shot_get(httpd_req_t *req)
 {
+    if (!require_auth(req)) return ESP_FAIL;
     const uint16_t *fb = bsp_display_framebuffer();
     if (fb == NULL) {
         return httpd_resp_send_500(req);
@@ -521,6 +589,7 @@ static esp_err_t shot_get(httpd_req_t *req)
 /* /api/cmd：纯文本命令（KEY n / PAGE n / ESL / ESLTEST / WXREFRESH / REBOOT） */
 static esp_err_t cmd_post(httpd_req_t *req)
 {
+    if (!require_auth(req)) return ESP_FAIL;
     static char body[256];
     int ret = recv_body_full(req, body, sizeof(body));
     if (ret == -3) {
@@ -568,6 +637,7 @@ static esp_err_t cmd_post(httpd_req_t *req)
 /* /api/log：拉 RAM 日志末尾 */
 static esp_err_t log_get(httpd_req_t *req)
 {
+    if (!require_auth(req)) return ESP_FAIL;
     EXT_RAM_BSS_ATTR static char lbuf[4096];
     size_t n = flog_tail(lbuf, sizeof(lbuf) - 1, 60);
     httpd_resp_set_type(req, "text/plain; charset=utf-8");
@@ -623,6 +693,7 @@ static esp_err_t auth_get(httpd_req_t *req)
    避免 strstr 跨行误命中。 */
 static esp_err_t authlog_get(httpd_req_t *req)
 {
+    if (!require_auth(req)) return ESP_FAIL;
     EXT_RAM_BSS_ATTR static char lbuf[6144];
     EXT_RAM_BSS_ATTR static char obuf[6144];
     size_t n = flog_tail(lbuf, sizeof(lbuf) - 1, 200);
@@ -666,6 +737,7 @@ static esp_err_t authlog_get(httpd_req_t *req)
 /* /api/ota：body = yingwang.bin */
 static esp_err_t ota_post(httpd_req_t *req)
 {
+    if (!require_auth(req)) return ESP_FAIL;
     const esp_partition_t *part = esp_ota_get_next_update_partition(NULL);
     if (part == NULL) {
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "no ota part");
@@ -742,6 +814,7 @@ esp_err_t webui_start(void)
     cfg.keep_alive_count = 3;
     cfg.stack_size = 10240;
     cfg.uri_match_fn = httpd_uri_match_wildcard;
+    web_token_ensure();      /* 生成网页鉴权 token（串口 WEB 命令可查） */
     if (httpd_start(&s_srv, &cfg) != ESP_OK) {
         ESP_LOGE(TAG, "HTTP 服务启动失败");
         s_srv = NULL;

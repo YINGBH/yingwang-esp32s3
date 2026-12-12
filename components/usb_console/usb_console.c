@@ -47,6 +47,7 @@ void app_set_esl_partial(bool on);
 void app_ui_wake(void);
 #include "esl_ble.h"
 esp_err_t webui_start(void);
+const char *webui_token(void);
 void webui_stop(void);
 #include "hitokoto.h"
 
@@ -930,8 +931,11 @@ static void cli_task(void *arg)
         if (cmd_is(line, "WEB")) {
             /* 启停板载网页。没有它就只能靠长按 BOOT，无头环境没法测 HTTP 接口。 */
             bool on = app_web_toggle();
-            printf("@{\"ok\":true,\"web\":%s,\"ip\":\"%s\"}\n",
-                   on ? "true" : "false", wifi_sta_ip());
+            const char *tk = on ? webui_token() : "";
+            printf("@{\"ok\":true,\"web\":%s,\"ip\":\"%s\",\"token\":\"%s\","
+                   "\"url\":\"http://%s/?token=%s\"}\n",
+                   on ? "true" : "false", wifi_sta_ip(), tk,
+                   wifi_sta_ip(), tk);
             fflush(stdout);
         } else if (cmd_is(line, "BOOTLOG")) {
             uint32_t boots = 0, abn = 0;

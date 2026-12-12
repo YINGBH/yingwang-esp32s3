@@ -2987,6 +2987,20 @@ void ui_unfreeze(void)
 }
 
 /* 串口/网页调试用：重播一次开机动画（speed=4 表示慢 4 倍） */
+/* OTA 自检确认：运行 OTA_CONFIRM_DELAY_MS 后仍存活，才把新镜像标记为有效。
+   若新固件在延时内崩溃并重启，bootloader 会因处于 pending-verify 状态回滚到旧槽。
+   这样才真正保留"OTA 失败可回滚"的能力（旧代码在启动瞬间就标记，等于关掉回滚）。 */
+#define OTA_CONFIRM_DELAY_MS 120000
+static void ota_confirm_task(void *arg)
+{
+    (void) arg;
+    vTaskDelay(pdMS_TO_TICKS(OTA_CONFIRM_DELAY_MS));
+    esp_ota_mark_app_valid_cancel_rollback();
+    ESP_LOGI(TAG, "运行 %d 秒稳定，标记 OTA 镜像有效（此后不再自动回滚）",
+             OTA_CONFIRM_DELAY_MS / 1000);
+    vTaskDelete(NULL);
+}
+
 static void boot_anim_task(void *arg)
 {
     int speed = (int) (intptr_t) arg;
@@ -5315,9 +5329,13 @@ void app_main(void)
     button_scan_mode();
 #endif
 
-    /* 新固件第一次跑起来就标记有效；只有存在 otadata 分区时才需要（单 factory 分区会报 not found otadata） */
+    /* OTA 回滚：旧实现在这里"一启动就标记有效"，等于把自动回滚彻底关掉
+       （新固件即使能启动但随后崩溃，也不会退回旧槽）。
+       现在改为：不在启动瞬间标记，而是延迟 OTA_CONFIRM_DELAY_MS 后仍存活才标记，
+       让"能启动但短时间崩溃"的新固件能被 bootloader 回滚。
+       只有存在 otadata 分区时才需要（单 factory 分区会报 not found otadata）。 */
     if (esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_OTA, NULL) != NULL) {
-        esp_ota_mark_app_valid_cancel_rollback();
+        xTaskCreate(ota_confirm_task, "otaconf", 3072, NULL, 3, NULL);
     }
     {
         const esp_partition_t *run = esp_ota_get_running_partition();

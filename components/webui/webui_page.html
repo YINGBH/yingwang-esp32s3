@@ -111,6 +111,11 @@ pre#logbox{max-height:260px;overflow:auto;background:#0b0f14;color:#c8d3e0;font:
 
 <script>
 const $=id=>document.getElementById(id);
+/* 网页鉴权：从 ?token= 或 localStorage 取 token，所有 /api/* 都带上请求头 */
+const TOKEN=new URLSearchParams(location.search).get('token')||localStorage.getItem('yw_token')||'';
+if(TOKEN)localStorage.setItem('yw_token',TOKEN);
+const api=(u,o)=>{o=o||{};o.headers=Object.assign({'X-Auth-Token':TOKEN},o.headers||{});return fetch(u,o);};
+if(!TOKEN){const s=$('st');if(s)s.textContent='⚠ 缺少 token：请在串口输入 WEB，用返回的 http://<IP>/?token=... 地址访问';}
 const pad=n=>String(n).padStart(2,'0');
 let cfg={};
 const FILL=['ssid','user','city','static_ip','wifi2','wifi3','lat','lon','brightness','rot','screen_off','charge_off','off_bright','theme','theme_bg','theme_accent','theme_auto','theme_day','theme_night','deco_border','deco_icon','deco_tag','bg_rotate','night_lite','daily_hito','esl_layout','esl_text','portal_profile','custom_url','custom_method','custom_body','custom_ok','custom_fail'];
@@ -119,7 +124,7 @@ const PW=['wifi_pass','portal_pass'];           // 密码：留空则不改
 
 async function st(fillForm=true){
   try{
-    const j=await (await fetch('/api/state')).json();cfg=j.cfg||{};
+    const j=await (await api('/api/state')).json();cfg=j.cfg||{};
     const wx=j.weather||{};
     $('st').textContent='v'+j.version+' · '+j.state+' · '+(j.ip||'未联网')+' · RSSI '+j.rssi+' · 内存 '+((j.heap/1024)|0)+'K · 运行 '+((j.uptime/60)|0)+'分'
       +' | 时间 '+(j.time||'--')+' | '+(wx.valid?(wx.desc+' '+wx.temp+'°C 湿'+wx.hum+'%'):'无天气')
@@ -145,11 +150,11 @@ function collect(){
   return b;
 }
 async function save(){
-  const r=await fetch('/api/set',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(collect())});
+  const r=await api('/api/set',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(collect())});
   $('st').textContent=await r.text();setTimeout(st,600);
 }
 async function shot(){
-  const buf=new Uint8Array(await (await fetch('/api/shot')).arrayBuffer());
+  const buf=new Uint8Array(await (await api('/api/shot')).arrayBuffer());
   const ctx=$('cv').getContext('2d');const img=ctx.createImageData(240,240);
   for(let i=0;i<57600;i++){const v=buf[i*2]|(buf[i*2+1]<<8);img.data[i*4]=((v>>11)&31)*255/31;img.data[i*4+1]=((v>>5)&63)*255/63;img.data[i*4+2]=(v&31)*255/31;img.data[i*4+3]=255}
   ctx.putImageData(img,0,0);
@@ -157,11 +162,11 @@ async function shot(){
 let liveTimer=null;
 function liveToggle(){if($('live').checked){shot();liveTimer=setInterval(shot,1000);}else{clearInterval(liveTimer);liveTimer=null;}}
 async function ota(){const f=$('f').files[0];if(!f)return;if(!confirm('升级会重启板子，继续？'))return;
-  $('om').textContent='上传中…';const r=await fetch('/api/ota',{method:'POST',body:f});$('om').textContent=await r.text();}
-async function cmd(c){const r=await fetch('/api/cmd',{method:'POST',body:c});$('st').textContent=await r.text();setTimeout(st,600);}
+  $('om').textContent='上传中…';const r=await api('/api/ota',{method:'POST',body:f});$('om').textContent=await r.text();}
+async function cmd(c){const r=await api('/api/cmd',{method:'POST',body:c});$('st').textContent=await r.text();setTimeout(st,600);}
 function rb(){if(confirm('重启板子？'))cmd('REBOOT');}
-async function lg(){const t=await (await fetch('/api/log')).text();$('logbox').textContent=t||'(空)';}
-async function saveAdv(){const t=$('adv').value.trim();if(!t)return;const r=await fetch('/api/set',{method:'POST',body:t});$('am').textContent=await r.text();st();}
+async function lg(){const t=await (await api('/api/log')).text();$('logbox').textContent=t||'(空)';}
+async function saveAdv(){const t=$('adv').value.trim();if(!t)return;const r=await api('/api/set',{method:'POST',body:t});$('am').textContent=await r.text();st();}
 $('brightness').oninput=e=>$('bv').textContent=e.target.value;
 setInterval(function(){st(false);},1000);st(true);
 </script>

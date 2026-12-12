@@ -6,3 +6,6 @@
    不再需要 USB 线和本地 serve.py。 */
 esp_err_t webui_start(void);
 void webui_stop(void);
+
+/** 当前网页鉴权 token（16 字节随机 hex）。用于串口打印带 token 的访问地址。 */
+const char *webui_token(void);
