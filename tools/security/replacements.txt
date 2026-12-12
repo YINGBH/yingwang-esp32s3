@@ -1,0 +1,16 @@
+# git-filter-repo --replace-text 规则
+#
+# 语法：literal:<旧串>==><新串>
+# 只替换「历史提交里的字面文本」，用于抹掉已脱敏文件在旧 commit 中残留的真实值。
+#
+# 使用前务必先审计（见 README）：历史里可能还有别的值（例如早期提交过
+# main/app_config.h，里面可能有真实账号/密码/SSID），那些必须一并补在本文件里。
+
+literal:218.26.145.168==><PORTAL_IP>
+literal:60.223.0.221==><AC_IP>
+literal:60.223.30.135==>10.x.x.x
+literal:60.223.81.136==>10.x.x.y
+
+# 如需一并清理明显的凭据痕迹（按实际审计结果启用）：
+# literal:APP_WIFI_SSID       "CUCC-SXXY-2.4G"==>APP_WIFI_SSID       "YOUR_WIFI_SSID"
+# literal:APP_PORTAL_BASE     "http://218.26.145.168:8090"==>APP_PORTAL_BASE     "http://YOUR_PORTAL_IP:8090"
