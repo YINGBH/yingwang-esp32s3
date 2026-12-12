@@ -106,19 +106,30 @@ static const char PAGE[] __attribute__((unused)) =
  * 页面（/、/auth）本身是静态 HTML，可无 token 打开，但里面拉数据会被 401 拒绝。
  * --------------------------------------------------------------------------- */
 static char s_web_token[33];
+static portMUX_TYPE s_tok_lock = portMUX_INITIALIZER_UNLOCKED;
 
 static void web_token_ensure(void)
 {
     if (s_web_token[0] != '\0') {
         return;
     }
+    /* 先生成到局部缓冲，再在临界区里"双检后写入"，避免 httpd 任务与串口
+       任务同时首次生成时交错写出半截 token。 */
+    char tmp[33];
     static const char hex[] = "0123456789abcdef";
     for (int i = 0; i < 16; i++) {
         uint8_t b = (uint8_t) (esp_random() & 0xFF);
-        s_web_token[i * 2]     = hex[b >> 4];
-        s_web_token[i * 2 + 1] = hex[b & 0x0F];
+        tmp[i * 2]     = hex[b >> 4];
+        tmp[i * 2 + 1] = hex[b & 0x0F];
     }
-    s_web_token[32] = '\0';
+    tmp[32] = '\0';
+
+    portENTER_CRITICAL(&s_tok_lock);
+    if (s_web_token[0] == '\0') {
+        memcpy(s_web_token, tmp, sizeof(tmp));
+    }
+    portEXIT_CRITICAL(&s_tok_lock);
+
     ESP_LOGI("webui", "网页鉴权 token：%s", s_web_token);
 }
 
@@ -667,17 +678,20 @@ static const char AUTH_PAGE[] =
 "<pre id=log>…</pre>"
 "<script>"
 "const $=id=>document.getElementById(id);"
+"const T=new URLSearchParams(location.search).get('token')||localStorage.getItem('yw_token')||'';"
+"if(T)localStorage.setItem('yw_token',T);"
+"const API=(u,o)=>{o=o||{};o.headers=Object.assign({'X-Auth-Token':T},o.headers||{});return fetch(u,o)};"
 "async function act(c){const t=$('log');t.textContent='执行 '+c+' …';"
-"try{const r=await fetch('/api/cmd',{method:'POST',body:c});t.textContent=await r.text()}"
+"try{const r=await API('/api/cmd',{method:'POST',body:c});t.textContent=await r.text()}"
 "catch(e){t.textContent='失败：'+e}setTimeout(load,2500)}"
 "async function load(){const t=$('log');try{"
-"const j=await (await fetch('/api/state')).json();const c=j.cfg||{};"
+"const j=await (await API('/api/state')).json();const c=j.cfg||{};"
 "$('h').innerHTML='<b>'+(j.state||'')+'</b> · '+(j.ssid||'未连接')+' · '+(j.ip||'-')"
 "+' · RSSI '+j.rssi+'<br>门户 base='+(c.portal_base||'(未发现)')"
 "+'<br>ac='+(c.portal_ac||'-')+' · 门户 ssid='+(c.portal_ssid||'-')"
 "+'<br>账号='+(c.user||'-')+' · 今日成功 '+(j.stats?j.stats.today_ok:'?')"
 "+' · 失败 '+(j.stats?j.stats.today_fail:'?');"
-"t.textContent=await (await fetch('/api/authlog')).text()||'(暂无认证日志)';"
+"t.textContent=await (await API('/api/authlog')).text()||'(暂无认证日志)';"
 "}catch(e){t.textContent='连不上板子：'+e}}"
 "setInterval(load,5000);load();"
 "</script>";
