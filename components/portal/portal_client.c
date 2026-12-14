@@ -390,6 +390,12 @@ static int http_request(const char *url, esp_http_client_method_t method,
         .truncated = false,
     };
     ctx.location[0] = '\0';
+    /* 成功路径也必须先把 body 置空：如果响应第一个数据块就超过 body_cap，
+       http_event 走 truncated 分支一个字节都不写，body 保持未初始化，
+       后面 65 处 strstr(body, ...) 会读到缓冲外的内存。 */
+    if (body != NULL && body_cap > 0) {
+        body[0] = '\0';
+    }
 
     esp_http_client_config_t cfg = {
         .url                   = url,

@@ -308,6 +308,16 @@ static void utf8_head(const char *s, char *out, size_t cap, int maxc)
     while (*p && c < maxc) {
         int len = (*p < 0x80) ? 1
                   : (((*p & 0xE0) == 0xC0) ? 2 : (((*p & 0xF0) == 0xE0) ? 3 : 4));
+        /* 首字节只说明"最多几字节"，字符串可能提前结束：把 len 收窄到实际
+           连续非零字节数，否则 memcpy 会读到 \0 之后的内存（越界读）。 */
+        int avail = 0;
+        while (avail < len && p[avail] != 0) {
+            avail++;
+        }
+        if (avail == 0) {
+            break;
+        }
+        len = avail;
         if (n + (size_t) len + 1 > cap) {
             break;
         }
