@@ -211,11 +211,11 @@ static int64_t  s_noise_until_ms = 0;         /* 提醒持续到这个时刻 */
 #define NOISE_SHOW_MS  30000     /* 提醒显示 30 秒 */
 /* 夜间省电分两段：
    22:00~06:00 关 WiFi 并强制息屏（背光全关）；
-   06:00~08:30 开 WiFi 做早间认证，屏幕低亮 10% 只显示 HH:MM；
-   08:30 后恢复正常显示。 */
+06:00~07:30 开 WiFi 做早间认证，屏幕低亮 10% 只显示 HH:MM；
+    07:30 后恢复正常显示。 */
 static volatile bool     s_night_idle = false;
 static volatile bool     s_sleep_screen_off = false; /* 22:00~06:00：强制息屏 */
-static volatile bool     s_morning_lite = false;     /* 06:00~08:30：早间低亮时间 */
+static volatile bool     s_morning_lite = false;     /* 06:00~07:30：大字时间 */
 
 /* 极简省电显示：
    - 背光压到 NIGHT_LITE_BL(10)，黑底只画 HH:MM，不画状态栏/天气/日期/角标
@@ -5044,11 +5044,11 @@ static void night_wifi_task(void *arg)
         if (t.tm_year >= 120 && time_weather_is_exact()) {
             int hour = t.tm_hour;
             int minute = t.tm_min;
-            /* 22:00~06:00 关 WiFi + 息屏；06:00~08:30 早间低亮只显示时间 */
+            /* 22:00~06:00 关 WiFi + 息屏；06:00~07:30 大字时间（低亮只显示 HH:MM） */
             /* 06:00 开网，夜间完全关闭 WiFi */
             bool night = (hour >= 22) || (hour < 6);
-            bool morning = (hour >= 6 && hour <= 8 &&
-                            !(hour == 8 && minute >= 30));
+            /* 大字时间：06:00 起，到 07:30 结束（07:30:00 起恢复正常显示） */
+            bool morning = (hour == 6) || (hour == 7 && minute < 30);
 
             if (night) {
                 if (!s_night_idle) {
@@ -5089,15 +5089,15 @@ static void night_wifi_task(void *arg)
                     app_evt_add(APP_EVT_NET_ON, 0);
                     set_state(ST_WIFI, "早上开网");
                 }
-                /* 06:00~08:30：低亮 10% 只显示 HH:MM；08:30 后恢复 */
+                /* 06:00~07:30：低亮 10% 只显示 HH:MM；07:30 后恢复 */
                 if (morning != s_morning_lite) {
                     s_morning_lite = morning;
                     if (s_ui_task_h != NULL) {
                         xTaskNotifyGive(s_ui_task_h);
                     }
                     ESP_LOGW(TAG, "%s", morning
-                             ? "06:00~08:30 早间低亮：背光 10%，只显示时间"
-                             : "08:30 到了：退出早间低亮，恢复正常显示");
+                             ? "06:00~07:30 大字时间：背光 10%，只显示时间"
+                             : "07:30 到了：退出大字时间，恢复正常显示");
                 }
 
                 /* 6 点这一段等联网对时（天气交给 8 点那次），一夜只做一次 */
