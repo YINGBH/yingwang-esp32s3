@@ -130,7 +130,11 @@ static void web_token_ensure(void)
     }
     portEXIT_CRITICAL(&s_tok_lock);
 
-    ESP_LOGI("webui", "网页鉴权 token：%s", s_web_token);
+    /* 日志只打码：日志会进 flog 环形缓冲和屏幕诊断页，截图/分享会泄露 token。
+       完整 token 只在串口 WEB 命令里给（物理接触才算可信通道）。 */
+    ESP_LOGI("webui", "网页鉴权 token 已生成：%c%c%c%c****%c%c%c%c（串口 WEB 查看完整）",
+             s_web_token[0], s_web_token[1], s_web_token[2], s_web_token[3],
+             s_web_token[28], s_web_token[29], s_web_token[30], s_web_token[31]);
 }
 
 const char *webui_token(void)

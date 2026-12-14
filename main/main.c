@@ -3025,8 +3025,9 @@ void ui_unfreeze(void)
 /* 串口/网页调试用：重播一次开机动画（speed=4 表示慢 4 倍） */
 /* OTA 自检确认：运行 OTA_CONFIRM_DELAY_MS 后仍存活，才把新镜像标记为有效。
    若新固件在延时内崩溃并重启，bootloader 会因处于 pending-verify 状态回滚到旧槽。
-   这样才真正保留"OTA 失败可回滚"的能力（旧代码在启动瞬间就标记，等于关掉回滚）。 */
-#define OTA_CONFIRM_DELAY_MS 120000
+   延时取 5 分钟：1~2 分钟太短，06:10 自检、看门狗等正常重启会被误判成"新固件有问题"
+   而回滚；5 分钟能跨过开机后的各类自检，又远小于一次正常使用周期。 */
+#define OTA_CONFIRM_DELAY_MS 300000
 static void ota_confirm_task(void *arg)
 {
     (void) arg;
@@ -3380,7 +3381,7 @@ static void ui_task(void *arg)
                但退出极简时背光被先灭到 0 等重画，得在这里也消费掉 pending，
                否则验证码这几秒是黑屏，用户看不到码也没法按键。 */
             if (s_night_lite_pending_bl >= 0) {
-                bsp_display_backlight(s_night_lite_pending_bl);
+                bsp_display_backlight(s_sleep_screen_off ? 0 : s_night_lite_pending_bl);
                 s_night_lite_pending_bl = -1;
             }
             vTaskDelay(pdMS_TO_TICKS(200));
@@ -3492,7 +3493,7 @@ static void ui_task(void *arg)
             }
             /* 画面已经画好，现在才把背光从 0 提到目标值，避免旧画面闪一下 */
             if (s_night_lite_pending_bl >= 0) {
-                bsp_display_backlight(s_night_lite_pending_bl);
+                bsp_display_backlight(s_sleep_screen_off ? 0 : s_night_lite_pending_bl);
                 s_night_lite_pending_bl = -1;
             }
             /* 闹钟在极简模式也要能响并跳到闹钟页（否则 8 小时里提醒全丢） */
@@ -3648,7 +3649,7 @@ static void ui_task(void *arg)
         bsp_display_flush();
         /* 退出极简时正常页已经画完，这时才恢复亮度（进入时同理在极简分支里做） */
         if (s_night_lite_pending_bl >= 0) {
-            bsp_display_backlight(s_night_lite_pending_bl);
+            bsp_display_backlight(s_sleep_screen_off ? 0 : s_night_lite_pending_bl);
             s_night_lite_pending_bl = -1;
         }
 
@@ -4238,6 +4239,7 @@ void app_wifi_night(bool on)
         s_morning_lite = false;
         s_sleep_screen_off = false;
         night_lite_wake_set(0);
+        s_night_lite_pending_bl = -1;   /* 同自动退出：别让残留的 0 把背光关掉 */
         if (s_ui_task_h != NULL) {
             xTaskNotifyGive(s_ui_task_h);
         }
@@ -5051,16 +5053,21 @@ static void night_wifi_task(void *arg)
             if (night) {
                 if (!s_night_idle) {
                     s_night_idle = true;
-                    s_night_lite_req = false;      /* 这一段不显示时间，直接息屏 */
+                    /* 需求：22:00~06:00 屏幕真正息屏；06:00 之后才是大字时间。
+                       所以这里必须：不显示时间 + 强制息屏（背光全关、清屏）。 */
+                    s_night_lite_req = false;
                     s_morning_lite = false;
                     s_sleep_screen_off = true;
                     night_lite_wake_set(0);
+                    /* 关键：清掉"待恢复背光"，否则下一次普通页面绘制结束
+                       会把背光按旧值重新点亮，表现为"夜里没熄屏"。 */
+                    s_night_lite_pending_bl = 0;
                     if (s_ui_task_h != NULL) {
                         xTaskNotifyGive(s_ui_task_h);
                     }
                     wifi_sta_power(false);
                     set_state(ST_NIGHT, "夜间休眠（息屏）");
-                    ESP_LOGW(TAG, "22:00~06:00 省电：关闭 WiFi，屏幕息屏");
+                    ESP_LOGW(TAG, "22:00~06:00 省电：关闭 WiFi，屏幕息屏（背光全关）");
                 }
                 morning_sync_done = false;
             } else {
@@ -5071,6 +5078,9 @@ static void night_wifi_task(void *arg)
                     s_night_lite_req = false;
                     s_morning_lite = false;
                     night_lite_wake_set(0);
+                    /* 进入夜间时 pending_bl 被设成了 0；退出时必须复位为 -1，
+                       否则下帧绘制完会把背光设为 0，屏幕看起来是黑的。 */
+                    s_night_lite_pending_bl = -1;
                     if (s_ui_task_h != NULL) {
                         xTaskNotifyGive(s_ui_task_h);
                     }
