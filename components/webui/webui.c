@@ -170,6 +170,10 @@ static bool require_auth(httpd_req_t *req)
     if (web_auth_ok(req)) {
         return true;
     }
+    /* 未授权时直接返回 401，此时 POST 的 body 还没读。keep-alive 下残留体
+       会把下一个请求的帧边界搞乱（客户端常见表现是 "连接被重置"）。
+       要求关连接，由 httpd 丢弃剩余数据。 */
+    httpd_resp_set_hdr(req, "Connection", "close");
     httpd_resp_set_status(req, "401 Unauthorized");
     httpd_resp_set_type(req, "text/plain; charset=utf-8");
     httpd_resp_send(req, "需要 token：串口输入 WEB 查看带 token 的访问地址", HTTPD_RESP_USE_STRLEN);

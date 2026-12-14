@@ -944,7 +944,7 @@ static void cli_task(void *arg)
             if (scale_scan_get(&s)) {
                 int w100 = scale_weight_x100(&s);
                 int o10  = scale_imp_x10(&s);
-                printf("@{\"ok\":true,\"valid\":true,\"stable\":%s,\"kg\":%d.%02d,"
+                printf("@{\"ok\":true,\"valid\":true,\"stable\":%s,\"weight\":%d.%02d,"
                        "\"ohm\":%d.%d,\"unit\":%d,\"res\":%d,\"age_ms\":%lld}\n",
                        s.stable ? "true" : "false", w100 / 100, w100 % 100,
                        o10 / 10, o10 % 10, s.unit, s.res, (long long) s.age_ms);
